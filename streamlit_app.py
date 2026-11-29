@@ -446,6 +446,8 @@ template_html = r"""<!DOCTYPE html>
   </script>
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Client-side OCR Engine -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <!-- Google Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@600;700;800;900&display=swap" rel="stylesheet">
@@ -2030,6 +2032,8 @@ template_html = r"""<!DOCTYPE html>
       showToast(`Order #${newOrderId} placed (${selectedPaymentMode})! Delivery OTP: ${otp}`, true);
     }
 
+    let lastDetectedRxMeds = [];
+
     // 5. Prescription OCR Scanner matching localhost CustomerPortalView.tsx
     function getDetectedRxMeds() {
       return [
@@ -2037,6 +2041,74 @@ template_html = r"""<!DOCTYPE html>
         findMedicineByTerms(["atorva 20", "atorvastatin"]),
         findMedicineByTerms(["ecosprin 75", "aspirin"])
       ].filter(Boolean);
+    }
+
+    function matchMedicinesFromText(extractedText) {
+      if (!extractedText || typeof extractedText !== "string") return [];
+      const lower = extractedText.toLowerCase();
+      const matched = [];
+      for (const m of MEDICINES) {
+        const n = (m.name || "").toLowerCase();
+        const g = (m.generic_name || "").toLowerCase();
+        const baseName = n.split(" ")[0].replace(/[^a-z0-9]/g, "");
+        const genBase = g.split(" ")[0].replace(/[^a-z0-9]/g, "");
+        if (baseName.length >= 4 && lower.includes(baseName)) {
+          if (!matched.some(item => item.id === m.id)) matched.push(m);
+        } else if (genBase.length >= 5 && lower.includes(genBase)) {
+          if (!matched.some(item => item.id === m.id)) matched.push(m);
+        }
+      }
+      return matched.slice(0, 6);
+    }
+
+    function renderScanResults(meds) {
+      const beam = document.getElementById("scanner-laser-beam");
+      const indicator = document.getElementById("scanner-status-indicator");
+      const resultsSec = document.getElementById("scanner-results-section");
+      const matchedList = document.getElementById("scanner-matched-items");
+
+      if (beam) beam.classList.add("hidden");
+      if (indicator) indicator.classList.add("hidden");
+
+      if (meds.length > 0) {
+        rxUploaded = true;
+        lastDetectedRxMeds = meds;
+        if (matchedList) {
+          matchedList.innerHTML = meds.map(m => `
+            <div class="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs">
+              <div>
+                <div class="font-bold text-white">${escHtml(m.name)}</div>
+                <div class="text-slate-400 text-[11px]">${escHtml(m.generic_name)} · ₹${parseFloat(m.unit_price || m.mrp).toFixed(2)}</div>
+              </div>
+              <button
+                onclick="addToCart(${m.id})"
+                class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                Add to Cart
+              </button>
+            </div>
+          `).join("");
+        }
+        if (resultsSec) resultsSec.classList.remove("hidden");
+        try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+        showToast(`Prescription OCR reading completed: ${meds.length} formulation(s) resolved!`, true);
+      } else {
+        rxUploaded = false;
+        lastDetectedRxMeds = [];
+        if (matchedList) {
+          matchedList.innerHTML = `
+            <div class="p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 text-amber-200 text-xs text-left space-y-1.5">
+              <div class="font-bold text-amber-300 uppercase tracking-wider">Unreadable / No Formulations Extracted</div>
+              <p class="text-[11px] text-slate-300 leading-relaxed">
+                Honest OCR processing found no recognizable drug formulations in the uploaded document. Please upload a clear clinical prescription with legible drug names.
+              </p>
+            </div>
+          `;
+        }
+        if (resultsSec) resultsSec.classList.remove("hidden");
+        try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+        showToast("Prescription OCR: No recognizable medications found in document.", false);
+      }
     }
 
     function triggerSamplePrescriptionScan(selectedFile) {
@@ -2050,66 +2122,39 @@ template_html = r"""<!DOCTYPE html>
       if (indicator) indicator.classList.remove("hidden");
       if (resultsSec) resultsSec.classList.add("hidden");
 
-      setTimeout(() => {
-        if (beam) beam.classList.add("hidden");
-        if (indicator) indicator.classList.add("hidden");
+      if (!selectedFile) {
+        // Clinical Sample Scan (Dr. Arvind Kapoor: Telma 40, Atorva 20, Ecosprin 75)
+        setTimeout(() => {
+          const meds = getDetectedRxMeds();
+          renderScanResults(meds);
+        }, 1000);
+        return;
+      }
 
-        const matchedList = document.getElementById("scanner-matched-items");
-        let meds = [];
-
-        if (selectedFile) {
-          const fname = (selectedFile.name || "").toLowerCase();
-          // Extract genuine matching drugs from file name / clinical terms
-          meds = MEDICINES.filter(m => {
-            const n = (m.name || "").toLowerCase();
-            const g = (m.generic_name || "").toLowerCase();
-            const token = n.split(" ")[0];
-            return (token.length > 3 && fname.includes(token)) ||
-                   (g.length > 4 && fname.includes(g.split(" ")[0]));
+      // Check if file is image and Tesseract.js is available
+      if (typeof Tesseract !== "undefined" && selectedFile.type && selectedFile.type.startsWith("image/")) {
+        Tesseract.recognize(selectedFile, 'eng')
+          .then(({ data: { text } }) => {
+            const meds = matchMedicinesFromText(text);
+            renderScanResults(meds);
+          })
+          .catch(() => {
+            renderScanResults([]);
           });
-        } else {
-          // Clinical Sample Prescription (Dr. Arvind Kapoor: Telma 40, Atorva 20, Ecosprin 75)
-          meds = getDetectedRxMeds();
-        }
+        return;
+      }
 
-        if (meds.length > 0) {
-          rxUploaded = true;
-          if (matchedList) {
-            matchedList.innerHTML = meds.map(m => `
-              <div class="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs">
-                <div>
-                  <div class="font-bold text-white">${escHtml(m.name)}</div>
-                  <div class="text-slate-400 text-[11px]">${escHtml(m.generic_name)} · ₹${parseFloat(m.unit_price || m.mrp).toFixed(2)}</div>
-                </div>
-                <button
-                  onclick="addToCart(${m.id})"
-                  class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
-                >
-                  Add to Cart
-                </button>
-              </div>
-            `).join("");
-          }
-          if (resultsSec) resultsSec.classList.remove("hidden");
-          try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-          showToast(`Prescription OCR reading completed: ${meds.length} formulation(s) resolved!`, true);
-        } else {
-          rxUploaded = false;
-          if (matchedList) {
-            matchedList.innerHTML = `
-              <div class="p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 text-amber-200 text-xs text-left space-y-1.5">
-                <div class="font-bold text-amber-300 uppercase tracking-wider">Unreadable / No Formulations Extracted</div>
-                <p class="text-[11px] text-slate-300 leading-relaxed">
-                  Honest OCR processing found no recognizable drug formulations in the uploaded document. Please upload a clear clinical prescription with legible drug names.
-                </p>
-              </div>
-            `;
-          }
-          if (resultsSec) resultsSec.classList.remove("hidden");
-          try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-          showToast("Prescription OCR: No recognizable medications found in document.", false);
-        }
-      }, 1200);
+      // For PDF or text documents: read raw text stream
+      const textReader = new FileReader();
+      textReader.onload = function(evt) {
+        const rawContent = evt.target && typeof evt.target.result === "string" ? evt.target.result : "";
+        const meds = matchMedicinesFromText(rawContent);
+        renderScanResults(meds);
+      };
+      textReader.onerror = function() {
+        renderScanResults([]);
+      };
+      textReader.readAsText(selectedFile);
     }
 
     function handleCustomerRxUpload(input) {
@@ -2128,14 +2173,13 @@ template_html = r"""<!DOCTYPE html>
     }
 
     function addAllDetectedRxToCart() {
-      if (!rxUploaded) {
+      if (!rxUploaded || lastDetectedRxMeds.length === 0) {
         showToast("No valid prescription medicines detected to add.", false);
         return;
       }
-      const meds = getDetectedRxMeds();
-      meds.forEach(m => addToCart(m.id));
+      lastDetectedRxMeds.forEach(m => addToCart(m.id));
       toggleCart();
-      showToast(`Added all 3 detected formulations to cart!`, true);
+      showToast(`Added all ${lastDetectedRxMeds.length} detected formulation(s) to cart!`, true);
     }
 
     // 6. AI Clinical Ailment Specialist matching localhost CustomerPortalView.tsx

@@ -251,6 +251,9 @@ def test_cross_pharmacy_cart_conflict_resolution(client):
     assert cart.status_code == 200
     assert cart.json["pharmacy"]["id"] == 2
 
+    # Clean up test cart
+    client.delete("/api/cart")
+
 
 def test_static_asset_404_no_html_masking(client):
     """DEF-03: Missing static assets must return 404, not HTML 200 index.html."""

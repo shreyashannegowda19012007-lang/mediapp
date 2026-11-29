@@ -108,6 +108,11 @@ def test_incorrect_otp_fails(app, client):
     assert res.status_code == 400
     assert "Invalid delivery OTP" in res.json.get("error", "")
 
+    # Clean up order so it doesn't leak into courier capacity pool
+    with app.app_context():
+        with get_db() as conn:
+            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
+
 
 def test_expired_otp_fails(app, client):
     """Expired OTP (> 24 hours old) must fail with HTTP 400."""
@@ -119,6 +124,11 @@ def test_expired_otp_fails(app, client):
     res = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "123456"})
     assert res.status_code == 400
     assert "expired" in res.json.get("error", "").lower()
+
+    # Clean up order so it doesn't leak into courier capacity pool
+    with app.app_context():
+        with get_db() as conn:
+            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
 
 
 def test_valid_otp_succeeds_once_and_previously_consumed_otp_fails(app, client):
@@ -304,3 +314,67 @@ def test_ai_ailment_missing_credentials_fails_closed(client, monkeypatch):
     # Must report error honestly (400 bad request/config error), not mock/fabricate
     assert res.status_code in [400, 500, 502, 503]
     assert "GEMINI_API_KEY" in res.json.get("error", "") or "API key" in res.json.get("error", "")
+
+
+# -----------------------------------------------------------------------------
+# 6. Deep Edge-Case & Concurrency Testing
+# -----------------------------------------------------------------------------
+
+def test_concurrent_otp_verification_single_winner(app, client):
+    """Stress-test concurrent OTP submissions: exactly 1 must succeed and others must fail."""
+    import concurrent.futures
+    order_id = _create_ready_order_with_otp(app, client, otp="445566")
+
+    # Login delivery agent
+    login_res = client.post("/api/auth/demo-login", json={"role": "delivery"})
+    assert login_res.status_code == 200
+
+    def attempt_verify():
+        # Each client session makes a verification call
+        c = app.test_client()
+        c.post("/api/auth/demo-login", json={"role": "delivery"})
+        return c.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "445566"}).status_code
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        futures = [executor.submit(attempt_verify) for _ in range(5)]
+        results = [f.result() for f in futures]
+
+    successes = [code for code in results if code == 200]
+    failures = [code for code in results if code == 400]
+
+    assert len(successes) == 1, f"Expected exactly 1 success, got {len(successes)}: {results}"
+    assert len(failures) == 4, f"Expected 4 rejections, got {len(failures)}: {results}"
+
+
+def test_malformed_corrupt_prescription_image_handling(client):
+    """Uploading truncated/corrupt binary data to OCR endpoint fails closed safely without 500."""
+    corrupt_bytes = io.BytesIO(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR...GARBAGE_DATA_TRUNCATED")
+    client.post("/api/auth/demo-login", json={"role": "customer"})
+    res = client.post(
+        "/api/prescriptions/upload",
+        data={"file": (corrupt_bytes, "corrupt_image.png")},
+        content_type="multipart/form-data"
+    )
+    # Server must gracefully handle corruption: either 201 unreadable or 400 bad image
+    assert res.status_code in [200, 201, 400]
+    if res.status_code in [200, 201]:
+        assert res.json.get("detected_medicines") == []
+
+
+def test_blank_and_whitespace_otp_rejected(app, client):
+    """Blank and whitespace OTP submissions must be rejected with HTTP 400."""
+    order_id = _create_ready_order_with_otp(app, client, otp="112233")
+    client.post("/api/auth/demo-login", json={"role": "delivery"})
+
+    res_empty = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": ""})
+    assert res_empty.status_code == 400
+    assert "required" in res_empty.json.get("error", "").lower()
+
+    res_whitespace = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "   "})
+    assert res_whitespace.status_code == 400
+    assert "required" in res_whitespace.json.get("error", "").lower()
+
+    # Clean up order so it doesn't leak into courier capacity pool
+    with app.app_context():
+        with get_db() as conn:
+            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))

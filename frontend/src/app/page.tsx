@@ -12,6 +12,7 @@ import { AccessRestricted } from "@/components/auth/AccessRestricted";
 import { AuthModal } from "@/components/auth/AuthModal";
 import { useAuthStore } from "@/store/useAuthStore";
 import { useCartStore } from "@/store/useCartStore";
+import { X } from "lucide-react";
 
 export type PortalType = "landing" | "customer" | "pharmacy" | "admin" | "delivery";
 
@@ -102,9 +103,10 @@ export default function Home() {
             <span>Authentication Notice: {authNotice}</span>
             <button
               onClick={() => setAuthNotice(null)}
-              className="text-slate-400 hover:text-white ml-3 text-sm font-bold cursor-pointer"
+              className="text-slate-400 hover:text-white ml-3 p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
+              aria-label="Dismiss notice"
             >
-              ✕
+              <X className="h-4 w-4" />
             </button>
           </div>
         </div>
