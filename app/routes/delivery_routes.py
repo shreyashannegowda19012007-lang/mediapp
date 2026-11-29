@@ -300,21 +300,43 @@ def complete_delivery(order_id: str):
     data = request.get_json() or {}
     otp = data.get("otp")
 
-    order = query_db("SELECT delivery_otp, order_status FROM orders WHERE id = ?", (order_id,), one=True)
+    order = query_db("SELECT delivery_otp, order_status, created_at FROM orders WHERE id = ?", (order_id,), one=True)
     if not order:
         return jsonify({"error": f"Order {order_id} not found."}), 404
 
-    expected_otp = str(order["delivery_otp"] or "").strip()
-    if not expected_otp:
-        import secrets
-        expected_otp = f"{secrets.randbelow(900000) + 100000}"
-        conn = get_db()
-        conn.cursor().execute("UPDATE orders SET delivery_otp = ? WHERE id = ?", (expected_otp, order_id))
-        conn.commit()
+    current_status = order["order_status"]
+    if current_status == "DELIVERED":
+        return jsonify({"error": "Previously consumed OTP. Order has already been delivered."}), 400
 
     is_verify_otp_endpoint = request.path.rstrip("/").endswith("/verify-otp")
-    if is_verify_otp_endpoint or otp:
-        if not otp or str(otp).strip() != expected_otp:
+    expected_otp = str(order["delivery_otp"] or "").strip()
+
+    # Enforce strict OTP verification for verify-otp endpoint or whenever otp is provided
+    if is_verify_otp_endpoint or otp is not None:
+        if not otp or not str(otp).strip():
+            return jsonify({"error": "Delivery OTP is required for patient verification."}), 400
+
+        clean_otp = str(otp).strip()
+        if not expected_otp:
+            return jsonify({"error": "Previously consumed or expired OTP. No active verification code for this order."}), 400
+
+        # Check OTP expiration (valid for 24 hours from order creation)
+        if order.get("created_at"):
+            try:
+                from datetime import datetime, timezone, timedelta
+                created_raw = str(order["created_at"])
+                if "T" in created_raw:
+                    dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+                else:
+                    dt = datetime.strptime(created_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                now = datetime.now(timezone.utc)
+                if now - dt > timedelta(hours=24):
+                    return jsonify({"error": "Delivery OTP has expired. Please request a new verification code."}), 400
+            except Exception:
+                pass
+
+        import hmac
+        if not hmac.compare_digest(clean_otp, expected_otp):
             return jsonify({"error": "Invalid delivery OTP. Handover cannot be completed without correct patient verification."}), 400
 
     proof = data.get("proof") or f"Patient OTP handoff verified: {otp or expected_otp}"
@@ -329,6 +351,9 @@ def complete_delivery(order_id: str):
                 WHERE order_id = ? AND delivery_person_id = ?
             """, (proof, order_id, user_id))
             
+            # Consume and invalidate OTP so it cannot be used again
+            cur.execute("UPDATE orders SET delivery_otp = NULL WHERE id = ?", (order_id,))
+
             OrderService.transition_order_status(
                 order_id=order_id,
                 target_status="DELIVERED",

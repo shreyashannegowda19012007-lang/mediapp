@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
   X,
@@ -26,8 +26,10 @@ interface AuthModalProps {
   onAuthSuccess?: () => void;
 }
 
+const emptySubscribe = () => () => {};
+
 export function AuthModal({ isOpen, onClose, onAuthSuccess }: AuthModalProps) {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -41,10 +43,6 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess }: AuthModalProps) {
   const [success, setSuccess] = useState<string | null>(null);
 
   const { setActiveRole, fetchSession } = useAuthStore();
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -66,7 +64,7 @@ export function AuthModal({ isOpen, onClose, onAuthSuccess }: AuthModalProps) {
     try {
       if (mode === "login") {
         const res = await api.auth.login({ email, password });
-        setActiveRole((res.user?.role as any) || "customer");
+        setActiveRole((res.user?.role as "customer" | "pharmacy" | "admin" | "delivery") || "customer");
         setSuccess("Authentication successful! Welcome back.");
       } else {
         if (password !== confirmPassword) {

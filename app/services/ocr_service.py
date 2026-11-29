@@ -208,6 +208,35 @@ class OCRService:
             except Exception:
                 text = ""
 
+            # If digital text was empty, attempt image extraction from scanned PDF pages
+            if not text:
+                try:
+                    import pypdf
+                    import tempfile
+                    with open(file_path, "rb") as f:
+                        reader = pypdf.PdfReader(f)
+                        pdf_page_texts = []
+                        for page in reader.pages:
+                            for img_obj in page.images:
+                                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_img:
+                                    tmp_img.write(img_obj.data)
+                                    tmp_img_path = tmp_img.name
+                                try:
+                                    img_text, img_prov = cls.extract_text_from_image(tmp_img_path)
+                                    if img_text:
+                                        pdf_page_texts.append(img_text)
+                                        provider = f"pdf_{img_prov}"
+                                finally:
+                                    if os.path.exists(tmp_img_path):
+                                        try:
+                                            os.remove(tmp_img_path)
+                                        except Exception:
+                                            pass
+                        if pdf_page_texts:
+                            text = "\n".join(pdf_page_texts).strip()
+                except Exception:
+                    pass
+
             # If pypdf could not extract text, inspect raw stream for readable text content
             if not text:
                 try:

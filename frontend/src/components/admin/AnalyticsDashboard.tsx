@@ -68,13 +68,11 @@ export function AnalyticsDashboard() {
   ]);
 
   const [timeframe, setTimeframe] = useState<"24h" | "7d" | "30d" | "all">("24h");
-  const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
-    setIsLoading(true);
     api.admin
       .getAnalytics(timeframe)
-      .then((res: any) => {
+      .then((res) => {
         if (res.metrics) {
           setMetrics(res.metrics);
           if (res.metrics.hourly_fulfillment && res.metrics.hourly_fulfillment.length > 0) {
@@ -90,9 +88,6 @@ export function AnalyticsDashboard() {
       })
       .catch(() => {
         // Fallback to rich telemetry baseline values
-      })
-      .finally(() => {
-        setIsLoading(false);
       });
   }, [timeframe]);
 

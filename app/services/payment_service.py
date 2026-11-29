@@ -102,6 +102,13 @@ class RazorpayPaymentProvider(PaymentProvider):
         if not (razorpay_order_id and razorpay_payment_id and razorpay_signature):
             return False, "", {"error": "Missing required Razorpay payment confirmation fields."}
 
+        if not self.key_secret:
+            return False, "", {"error": "Razorpay credentials are not configured on the server."}
+
+        # Reject mock tokens in real mode (fail-closed protection)
+        if razorpay_signature in ("mock_test_sig", "sig_verified_autorun") or str(razorpay_payment_id).startswith("pay_sim_"):
+            return False, "", {"error": "Simulated payment signatures rejected in real production mode."}
+
         # Verification string: razorpay_order_id + "|" + razorpay_payment_id
         message = f"{razorpay_order_id}|{razorpay_payment_id}".encode("utf-8")
         generated_signature = hmac.new(

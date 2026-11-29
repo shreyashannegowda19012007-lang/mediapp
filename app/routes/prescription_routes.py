@@ -93,11 +93,12 @@ def upload_prescription():
     rx_id = cur.lastrowid
 
     extracted_meds = ocr_result.get("extracted_medicines", [])
+    ocr_status = "unreadable" if ocr_result.get("provider") == "unreadable" else "processed"
     return jsonify({
         "status": "success",
-        "message": "Prescription uploaded and processed.",
+        "message": "Prescription uploaded and processed." if ocr_status != "unreadable" else "Prescription uploaded but unreadable. Queued for pharmacist review.",
         "prescription_id": rx_id,
-        "ocr_status": "pending",
+        "ocr_status": ocr_status,
         "detected_medicines": extracted_meds,
         "prescription": {
             "id": rx_id,

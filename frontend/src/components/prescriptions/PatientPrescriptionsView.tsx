@@ -26,6 +26,12 @@ interface PatientPrescriptionsViewProps {
   onNavigateToCatalogue?: (query?: string) => void;
 }
 
+interface UploadSuccessData {
+  prescription_id?: number;
+  detected_medicines?: string[];
+  [key: string]: unknown;
+}
+
 export function PatientPrescriptionsView({
   onNavigateToCatalogue,
 }: PatientPrescriptionsViewProps) {
@@ -36,7 +42,7 @@ export function PatientPrescriptionsView({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadSuccess, setUploadSuccess] = useState<any | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<UploadSuccessData | null>(null);
   const [showAuthModal, setShowAuthModal] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -61,7 +67,10 @@ export function PatientPrescriptionsView({
   }, [isAuthenticated]);
 
   useEffect(() => {
-    loadPrescriptions();
+    const timer = setTimeout(() => {
+      loadPrescriptions();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [loadPrescriptions]);
 
   // Handle local file selection

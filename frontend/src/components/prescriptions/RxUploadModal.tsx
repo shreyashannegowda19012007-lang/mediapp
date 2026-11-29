@@ -25,7 +25,8 @@ export function RxUploadModal({ isOpen, onClose, onUploadSuccess }: RxUploadModa
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    setMounted(true);
+    const timer = setTimeout(() => setMounted(true), 0);
+    return () => clearTimeout(timer);
   }, []);
 
   // Revoke object URL to prevent memory leaks

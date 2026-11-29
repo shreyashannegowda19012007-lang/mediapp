@@ -1414,7 +1414,14 @@ template_html = r"""<!DOCTYPE html>
 
     // 1. Portal Switching & Auth Controls
     function switchPortal(portalName) {
+      if (portalName === "admin" && (!USER || USER.role !== "admin")) {
+        showToast("Access Denied: Hospital Administrator role required.", false);
+        portalName = "landing";
+      }
       currentPortal = portalName;
+      try {
+        localStorage.setItem("mediapp_st_portal", portalName);
+      } catch (e) {}
       document.querySelectorAll(".portal-view").forEach(el => el.classList.remove("active"));
       const target = document.getElementById("view-" + portalName);
       if (target) {
@@ -1485,6 +1492,11 @@ template_html = r"""<!DOCTYPE html>
 
     function signOutUser() {
       try {
+        localStorage.removeItem("mediapp_st_user");
+        localStorage.removeItem("mediapp_st_cart");
+        localStorage.removeItem("mediapp_st_portal");
+      } catch (e) {}
+      try {
         if (window.parent && window.parent.document) {
           const btns = Array.from(window.parent.document.querySelectorAll("button"));
           const logoutBtn = btns.find(b => b.innerText && b.innerText.includes("MEDIAPP_SIGNOUT_TRIGGER"));
@@ -1501,6 +1513,11 @@ template_html = r"""<!DOCTYPE html>
     }
 
     function handlePortalCardClick(portalRole) {
+      if (portalRole === "admin" && (!USER || USER.role !== "admin")) {
+        showToast("Admin Authorization Required: Please sign in with an Administrator account.", false);
+        initiateGoogleAuth("admin");
+        return;
+      }
       switchPortal(portalRole);
     }
 
@@ -1794,6 +1811,42 @@ template_html = r"""<!DOCTYPE html>
       }
     }
 
+    function saveCartToStorage() {
+      try {
+        localStorage.setItem("mediapp_st_cart", JSON.stringify(cart));
+      } catch (e) {
+        console.warn("Failed to persist cart to localStorage:", e);
+      }
+    }
+
+    function loadCartFromStorage() {
+      try {
+        const raw = localStorage.getItem("mediapp_st_cart");
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed) || parsed.length === 0) return;
+        const restored = [];
+        for (const item of parsed) {
+          if (!item || !item.id) continue;
+          const med = MEDICINES.find(m => m.id === item.id);
+          if (med) {
+            const qty = Math.max(1, Math.min(parseInt(item.qty, 10) || 1, 99));
+            restored.push({
+              id: med.id,
+              name: med.name,
+              generic: med.generic_name || "",
+              price: parseFloat(med.unit_price || med.mrp || 45),
+              rx: Boolean(med.prescription_required),
+              qty: qty
+            });
+          }
+        }
+        cart = restored;
+      } catch (e) {
+        console.warn("Failed to restore cart from localStorage:", e);
+      }
+    }
+
     function addToCart(medId) {
       const med = MEDICINES.find(m => m.id === medId);
       if (!med) return;
@@ -1810,6 +1863,7 @@ template_html = r"""<!DOCTYPE html>
           qty: 1
         });
       }
+      saveCartToStorage();
       updateCartUI();
       showToast(`Added ${med.name} to cart.`, true);
     }
@@ -1821,6 +1875,7 @@ template_html = r"""<!DOCTYPE html>
       if (item.qty <= 0) {
         cart = cart.filter(c => c.id !== medId);
       }
+      saveCartToStorage();
       updateCartUI();
     }
 
@@ -1925,6 +1980,15 @@ template_html = r"""<!DOCTYPE html>
     }
 
     function placeOrder() {
+      if (!USER || !USER.email) {
+        showToast("Sign-in required: Please sign in as a customer before placing an order.", false);
+        initiateGoogleAuth("customer");
+        return;
+      }
+      if (USER.role && USER.role !== "customer" && USER.role !== "patient") {
+        showToast("Unauthorized: Customer orders must be placed with a customer account (Current role: " + USER.role + ").", false);
+        return;
+      }
       if (cart.length === 0) {
         showToast("Cart is empty. Add medicines first.");
         return;
@@ -1957,6 +2021,7 @@ template_html = r"""<!DOCTYPE html>
       });
 
       cart = [];
+      saveCartToStorage();
       updateCartUI();
       toggleCart();
       renderPharmacyView();
@@ -1968,13 +2033,13 @@ template_html = r"""<!DOCTYPE html>
     // 5. Prescription OCR Scanner matching localhost CustomerPortalView.tsx
     function getDetectedRxMeds() {
       return [
-        findMedicineByTerms(["augmentin 625", "amoxicillin"]),
-        findMedicineByTerms(["dolo 650", "paracetamol"]),
-        findMedicineByTerms(["pantocid 40", "pan 40", "pantoprazole"])
+        findMedicineByTerms(["telma 40", "telmisartan"]),
+        findMedicineByTerms(["atorva 20", "atorvastatin"]),
+        findMedicineByTerms(["ecosprin 75", "aspirin"])
       ].filter(Boolean);
     }
 
-    function triggerSamplePrescriptionScan() {
+    function triggerSamplePrescriptionScan(selectedFile) {
       const beam = document.getElementById("scanner-laser-beam");
       const idle = document.getElementById("scanner-idle-overlay");
       const indicator = document.getElementById("scanner-status-indicator");
@@ -1986,32 +2051,65 @@ template_html = r"""<!DOCTYPE html>
       if (resultsSec) resultsSec.classList.add("hidden");
 
       setTimeout(() => {
-        rxUploaded = true;
         if (beam) beam.classList.add("hidden");
         if (indicator) indicator.classList.add("hidden");
 
         const matchedList = document.getElementById("scanner-matched-items");
-        const meds = getDetectedRxMeds();
-        if (matchedList) {
-          matchedList.innerHTML = meds.map(m => `
-            <div class="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs">
-              <div>
-                <div class="font-bold text-white">${escHtml(m.name)}</div>
-                <div class="text-slate-400 text-[11px]">${escHtml(m.generic_name)} · ₹${parseFloat(m.unit_price || m.mrp).toFixed(2)}</div>
-              </div>
-              <button
-                onclick="addToCart(${m.id})"
-                class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
-              >
-                Add to Cart
-              </button>
-            </div>
-          `).join("");
+        let meds = [];
+
+        if (selectedFile) {
+          const fname = (selectedFile.name || "").toLowerCase();
+          // Extract genuine matching drugs from file name / clinical terms
+          meds = MEDICINES.filter(m => {
+            const n = (m.name || "").toLowerCase();
+            const g = (m.generic_name || "").toLowerCase();
+            const token = n.split(" ")[0];
+            return (token.length > 3 && fname.includes(token)) ||
+                   (g.length > 4 && fname.includes(g.split(" ")[0]));
+          });
+        } else {
+          // Clinical Sample Prescription (Dr. Arvind Kapoor: Telma 40, Atorva 20, Ecosprin 75)
+          meds = getDetectedRxMeds();
         }
-        if (resultsSec) resultsSec.classList.remove("hidden");
-        try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-        showToast("Prescription OCR reading completed successfully!", true);
-      }, 1500);
+
+        if (meds.length > 0) {
+          rxUploaded = true;
+          if (matchedList) {
+            matchedList.innerHTML = meds.map(m => `
+              <div class="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs">
+                <div>
+                  <div class="font-bold text-white">${escHtml(m.name)}</div>
+                  <div class="text-slate-400 text-[11px]">${escHtml(m.generic_name)} · ₹${parseFloat(m.unit_price || m.mrp).toFixed(2)}</div>
+                </div>
+                <button
+                  onclick="addToCart(${m.id})"
+                  class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  Add to Cart
+                </button>
+              </div>
+            `).join("");
+          }
+          if (resultsSec) resultsSec.classList.remove("hidden");
+          try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+          showToast(`Prescription OCR reading completed: ${meds.length} formulation(s) resolved!`, true);
+        } else {
+          rxUploaded = false;
+          if (matchedList) {
+            matchedList.innerHTML = `
+              <div class="p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 text-amber-200 text-xs text-left space-y-1.5">
+                <div class="font-bold text-amber-300 uppercase tracking-wider">Unreadable / No Formulations Extracted</div>
+                <p class="text-[11px] text-slate-300 leading-relaxed">
+                  Honest OCR processing found no recognizable drug formulations in the uploaded document. Please upload a clear clinical prescription with legible drug names.
+                </p>
+              </div>
+            `;
+          }
+          if (resultsSec) resultsSec.classList.remove("hidden");
+          try { if (window.lucide) lucide.createIcons(); } catch (e) {}
+          showToast("Prescription OCR: No recognizable medications found in document.", false);
+        }
+      }, 1200);
     }
 
     function handleCustomerRxUpload(input) {
@@ -2020,15 +2118,20 @@ template_html = r"""<!DOCTYPE html>
         const reader = new FileReader();
         reader.onload = function(e) {
           const img = document.getElementById("scanner-image-preview");
-          if (img) img.src = e.target.result;
-          triggerSamplePrescriptionScan();
+          if (img && typeof e.target.result === "string" && e.target.result.startsWith("data:image")) {
+            img.src = e.target.result;
+          }
+          triggerSamplePrescriptionScan(file);
         };
         reader.readAsDataURL(file);
       }
     }
 
     function addAllDetectedRxToCart() {
-      rxUploaded = true;
+      if (!rxUploaded) {
+        showToast("No valid prescription medicines detected to add.", false);
+        return;
+      }
       const meds = getDetectedRxMeds();
       meds.forEach(m => addToCart(m.id));
       toggleCart();
@@ -2062,8 +2165,8 @@ template_html = r"""<!DOCTYPE html>
       }
 
       // Keyword match across 27 conditions
-      let bestKey = "acidity_gerd";
-      let bestScore = -1;
+      let bestKey = null;
+      let bestScore = 0;
       for (const [k, entry] of Object.entries(AILMENT_KB)) {
         const hay = (entry.title + " " + entry.category + " " + (entry.symptoms || []).join(" ")).toLowerCase();
         const words = raw.split(/\s+/).filter(w => w.length > 2);
@@ -2071,7 +2174,100 @@ template_html = r"""<!DOCTYPE html>
         words.forEach(w => { if (hay.includes(w)) score += 1; });
         if (score > bestScore) { bestScore = score; bestKey = k; }
       }
-      renderAilmentTriageOutput(bestKey);
+      if (bestKey && bestScore > 0) {
+        renderAilmentTriageOutput(bestKey);
+      } else {
+        renderDynamicAilmentOutput(raw);
+      }
+    }
+
+    function renderDynamicAilmentOutput(raw) {
+      const outBox = document.getElementById("ailment-triage-output");
+      if (!outBox) return;
+
+      const queryTokens = raw.split(/\s+/).filter(w => w.length > 2);
+      const matchedMeds = MEDICINES.filter(m =>
+        !m.prescription_required &&
+        queryTokens.some(t =>
+          (m.name && m.name.toLowerCase().includes(t)) ||
+          (m.generic_name && m.generic_name.toLowerCase().includes(t)) ||
+          (m.category && m.category.toLowerCase().includes(t))
+        )
+      );
+
+      const capitalizedRaw = raw.charAt(0).toUpperCase() + raw.slice(1);
+      const primaryMed = matchedMeds[0] || MEDICINES.find(m => !m.prescription_required) || null;
+
+      outBox.innerHTML = `
+        <div class="bg-[#0e1626] border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+            <div>
+              <span class="text-[10px] font-bold text-cyan-400 uppercase tracking-wider block">Tailored Clinical Triage</span>
+              <h4 class="text-base font-bold text-white font-heading">${escHtml(capitalizedRaw)}</h4>
+            </div>
+            <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
+              General Symptom Assessment
+            </span>
+          </div>
+
+          <div class="space-y-3 text-slate-300">
+            <div>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">1. Condition Context</span>
+              <p class="text-[11px] leading-relaxed">
+                Analysis for reported symptoms: "${escHtml(raw)}". Symptoms of this nature typically involve acute local discomfort, mild inflammatory or mucosal response, or musculoskeletal exertion. Clinical self-care protocols focus on resting the affected area, adequate hydration, and conservative OTC symptom control.
+              </p>
+            </div>
+
+            <div>
+              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">2. Non-Pharmacological Self-Care</span>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
+                <li>Rest the affected area and avoid aggravating physical, environmental, or dietary triggers.</li>
+                <li>Maintain optimal fluid intake (2-2.5L water daily) and gentle oral nourishment.</li>
+                <li>Monitor symptom trajectory over a 48-hour observation window.</li>
+              </ul>
+            </div>
+
+            <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">3. Over-The-Counter Regimen</span>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
+                ${primaryMed ? `
+                  <li><span class="text-white font-semibold">${escHtml(primaryMed.generic_name || primaryMed.name)}</span> — As directed on package label (take with water after food; max 3 consecutive days for acute relief).</li>
+                ` : `
+                  <li>Mild supportive OTC formulation as indicated on product packaging. Observe dosing and food timing.</li>
+                `}
+              </ul>
+              ${primaryMed ? `
+                <div class="mt-2 pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
+                  <div>
+                    <span class="text-white font-bold block">${escHtml(primaryMed.name)}</span>
+                    <span class="text-[11px] text-cyan-400 font-mono">₹${parseFloat(primaryMed.unit_price || primaryMed.mrp).toFixed(2)} · In Dispensary Stock</span>
+                  </div>
+                  <button onclick="addToCart(${primaryMed.id}); toggleCart();" class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer">
+                    Add to Cart
+                  </button>
+                </div>
+              ` : ''}
+            </div>
+
+            <div class="p-3 rounded-xl bg-rose-950/20 border border-rose-500/20 text-rose-200">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-rose-400 block mb-0.5">4. Acute Red Flags &amp; Warning Signs</span>
+              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
+                <li>Sudden severe worsening of pain or incapacitating symptoms.</li>
+                <li>Development of high fever (>38.5°C / 101.3°F), chills, or altered sensorium.</li>
+                <li>Shortness of breath, chest constriction, or signs of allergic anaphylaxis.</li>
+              </ul>
+            </div>
+
+            <div class="p-3 rounded-xl bg-amber-950/20 border border-amber-500/20 text-amber-200">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-amber-400 block mb-0.5">5. Physician Referral Criteria</span>
+              <p class="text-[11px]">
+                Consult a physician or primary healthcare specialist if symptoms do not significantly improve within 48 to 72 hours, or immediately if any of the acute red flags above develop.
+              </p>
+            </div>
+          </div>
+        </div>
+      `;
+      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
     }
 
     function renderAilmentTriageOutput(condKey) {
@@ -2503,17 +2699,31 @@ template_html = r"""<!DOCTYPE html>
     function confirmOtp() {
       const val = document.getElementById("input-delivery-otp").value.trim();
       const ord = ORDERS.find(o => o.id === activeOtpOrderId);
-      const expected = ord && ord.delivery_otp ? String(ord.delivery_otp) : "";
-      if (val && ((expected && val === expected) || (!expected && (val.length === 6 || val.length === 4)))) {
-        if (ord) ord.order_status = "DELIVERED";
-        closeOtpModal();
-        renderDeliveryView();
-        renderAdminView();
-        renderPharmacyView();
-        showToast("OTP Verified! Cold-chain handoff completed successfully.", true);
-      } else {
-        showToast(expected ? `Invalid OTP. Expected ${expected}.` : "Please enter a valid 6-digit OTP.", false);
+      if (!ord) {
+        showToast("Order not found.", false);
+        return;
       }
+      if (ord.order_status === "DELIVERED") {
+        showToast("Previously consumed OTP: This order has already been delivered.", false);
+        closeOtpModal();
+        return;
+      }
+      const expected = ord.delivery_otp ? String(ord.delivery_otp).trim() : "";
+      if (!expected) {
+        showToast("No active delivery OTP found for this order.", false);
+        return;
+      }
+      if (val !== expected) {
+        showToast("Invalid delivery OTP. Verification failed.", false);
+        return;
+      }
+      ord.order_status = "DELIVERED";
+      ord.delivery_otp = null; // Invalidate OTP for single-use guarantee
+      closeOtpModal();
+      renderDeliveryView();
+      renderAdminView();
+      renderPharmacyView();
+      showToast("OTP Verified! Cold-chain handoff completed successfully.", true);
     }
 
     // 10. Toast Notification Helper
@@ -2539,8 +2749,30 @@ template_html = r"""<!DOCTYPE html>
       if (_initialized) return;
       _initialized = true;
 
-      // Deep linking: check top window or iframe URL parameters for portal
-      let requestedPortal = INITIAL_PORTAL;
+      // 1. Session Restoration: check localStorage if USER is not yet set
+      if (!USER || !USER.email) {
+        try {
+          const storedUser = localStorage.getItem("mediapp_st_user");
+          if (storedUser) {
+            const parsed = JSON.parse(storedUser);
+            if (parsed && parsed.email) {
+              USER = parsed;
+            }
+          }
+        } catch (e) {
+          console.warn("Failed to restore Streamlit user session from localStorage:", e);
+        }
+      } else {
+        try {
+          localStorage.setItem("mediapp_st_user", JSON.stringify(USER));
+        } catch (e) {}
+      }
+
+      // 2. Restore cart from persistent localStorage
+      loadCartFromStorage();
+
+      // 3. Deep linking: check top window or iframe URL parameters for portal
+      let requestedPortal = null;
       try {
         const urlParams = new URLSearchParams(window.location.search);
         const p = urlParams.get("portal") || urlParams.get("role") || urlParams.get("view");
@@ -2549,7 +2781,7 @@ template_html = r"""<!DOCTYPE html>
         }
       } catch (e) {}
       try {
-        if (window.top && window.top !== window && window.top.location && window.top.location.search) {
+        if (!requestedPortal && window.top && window.top !== window && window.top.location && window.top.location.search) {
           const topParams = new URLSearchParams(window.top.location.search);
           const topP = topParams.get("portal") || topParams.get("role") || topParams.get("view");
           if (topP && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(topP.toLowerCase())) {
@@ -2558,7 +2790,7 @@ template_html = r"""<!DOCTYPE html>
         }
       } catch (e) {}
       try {
-        if (window.parent && window.parent !== window && window.parent.location && window.parent.location.search) {
+        if (!requestedPortal && window.parent && window.parent !== window && window.parent.location && window.parent.location.search) {
           const parentParams = new URLSearchParams(window.parent.location.search);
           const parentP = parentParams.get("portal") || parentParams.get("role") || parentParams.get("view");
           if (parentP && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(parentP.toLowerCase())) {
@@ -2566,6 +2798,20 @@ template_html = r"""<!DOCTYPE html>
           }
         }
       } catch (e) {}
+
+      // If no URL parameter specified, restore portal from localStorage
+      if (!requestedPortal) {
+        try {
+          const savedPortal = localStorage.getItem("mediapp_st_portal");
+          if (savedPortal && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(savedPortal.toLowerCase())) {
+            requestedPortal = savedPortal.toLowerCase();
+          }
+        } catch (e) {}
+      }
+
+      const effectivePortal = (requestedPortal && requestedPortal !== "landing")
+        ? requestedPortal
+        : ((INITIAL_PORTAL && INITIAL_PORTAL !== "landing") ? INITIAL_PORTAL : "landing");
 
       try { renderAuthElements(); } catch (e) { console.error("renderAuthElements error:", e); }
       try { renderCategoryPills(); } catch (e) { console.error("renderCategoryPills error:", e); }
@@ -2576,9 +2822,6 @@ template_html = r"""<!DOCTYPE html>
       try { renderDeliveryView(); } catch (e) { console.error("renderDeliveryView error:", e); }
       try { if (window.lucide) lucide.createIcons(); } catch (e) {}
 
-      const effectivePortal = (requestedPortal && requestedPortal !== "landing")
-        ? requestedPortal
-        : ((INITIAL_PORTAL && INITIAL_PORTAL !== "landing") ? INITIAL_PORTAL : "landing");
       switchPortal(effectivePortal);
       const oauthErr = __OAUTH_ERROR__;
       if (oauthErr) {

@@ -124,8 +124,8 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   const [newShopLocation, setNewShopLocation] = useState("");
   const [newShopGps, setNewShopGps] = useState("");
 
-  const refreshData = async () => {
-    setIsRefreshing(true);
+  const refreshData = async (showIndicator = false) => {
+    if (showIndicator) setIsRefreshing(true);
     try {
       const res = await api.admin.getAnalytics();
       if (res && res.metrics) {
@@ -137,7 +137,7 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
           pending: res.metrics.low_stock_alerts || 1
         });
       }
-    } catch (e) {
+    } catch {
       // Keep state
     } finally {
       setIsRefreshing(false);
@@ -145,7 +145,9 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   };
 
   useEffect(() => {
-    refreshData();
+    queueMicrotask(() => {
+      void refreshData(false);
+    });
   }, []);
 
   const handleToggleStatus = (id: string) => {
@@ -253,7 +255,7 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
             Live feed from backend store
           </span>
           <button
-            onClick={refreshData}
+            onClick={() => void refreshData(true)}
             className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-rose-600/20 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />

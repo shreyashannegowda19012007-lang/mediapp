@@ -15,9 +15,9 @@ export function DeliveryRunsBoard({ onRunClaimed }: DeliveryRunsBoardProps) {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const fetchRuns = async () => {
+  const fetchRuns = async (showLoading = false) => {
     try {
-      setLoading(true);
+      if (showLoading) setLoading(true);
       const res = await api.delivery.getAvailableRuns();
       setRuns(res.orders || []);
     } catch {
@@ -28,9 +28,12 @@ export function DeliveryRunsBoard({ onRunClaimed }: DeliveryRunsBoardProps) {
   };
 
   useEffect(() => {
-    fetchRuns();
+    queueMicrotask(() => {
+      void fetchRuns(false);
+    });
     const interval = setInterval(() => {
-      fetchRuns();
+      if (typeof document !== "undefined" && document.hidden) return;
+      void fetchRuns(false);
     }, 15000);
     return () => clearInterval(interval);
   }, []);
@@ -72,7 +75,7 @@ export function DeliveryRunsBoard({ onRunClaimed }: DeliveryRunsBoardProps) {
         </div>
 
         <button
-          onClick={fetchRuns}
+          onClick={() => void fetchRuns(true)}
           disabled={loading}
           type="button"
           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all cursor-pointer"

@@ -7,8 +7,9 @@ interface AuthState {
   user: UserSession | null;
   activeRole: RoleType;
   isLoading: boolean;
+  isSessionRestoring: boolean;
   error: string | null;
-  
+
   // Actions
   fetchSession: () => Promise<void>;
   switchRole: (role: RoleType) => Promise<void>;
@@ -21,11 +22,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   activeRole: "customer",
   isLoading: false,
+  isSessionRestoring: true,
   error: null,
 
   fetchSession: async () => {
     try {
-      set({ isLoading: true, error: null });
+      set({ isLoading: true, isSessionRestoring: true, error: null });
       const res = await api.auth.getSession();
       if (res.authenticated && res.user) {
         set({ user: res.user, activeRole: res.user.role });
@@ -33,9 +35,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ user: null });
       }
     } catch {
-      // Keep state as is on network blip
+      // Keep state as is on transient network interruption
     } finally {
-      set({ isLoading: false });
+      set({ isLoading: false, isSessionRestoring: false });
     }
   },
 
@@ -67,6 +69,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ isLoading: true, error: null });
       const res = await api.auth.login({ email, password });
       if (res.user) {
+        if (typeof window !== "undefined" && res.token) {
+          localStorage.setItem("mediapp_token", res.token);
+        }
         set({ user: res.user, activeRole: res.user.role });
       }
     } catch (err: unknown) {
@@ -81,9 +86,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   logout: async () => {
     try {
       await api.auth.logout();
-      set({ user: null, activeRole: "customer" });
     } catch (err) {
       console.error(err);
+    } finally {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("mediapp_token");
+        sessionStorage.removeItem("mediapp_token");
+        localStorage.removeItem("mediapp_active_portal");
+      }
+      set({ user: null, activeRole: "customer" });
     }
   },
 }));

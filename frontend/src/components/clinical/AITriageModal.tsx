@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { X, Sparkles, AlertTriangle, ShieldCheck, ArrowRight, Loader2, HeartPulse, Plus, Check } from "lucide-react";
 import { api } from "@/lib/api";
@@ -11,20 +11,38 @@ interface AITriageModalProps {
   onClose: () => void;
 }
 
+const emptySubscribe = () => () => {};
+
+interface TriageData {
+  is_emergency?: boolean;
+  emergency_message?: string;
+  condition_name?: string;
+  condition?: string;
+  category?: string;
+  confidence?: number;
+  clinical_guidance?: string;
+  response?: string;
+  advice?: string;
+  summary?: string;
+  disclaimer?: string;
+  recommended_medicines?: Array<{
+    id?: number;
+    name?: string;
+    dosage?: string;
+    [key: string]: unknown;
+  }>;
+}
+
 export function AITriageModal({ isOpen, onClose }: AITriageModalProps) {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [query, setQuery] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const [result, setResult] = useState<any | null>(null);
+  const [result, setResult] = useState<TriageData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cartError, setCartError] = useState<string | null>(null);
   const [addedIds, setAddedIds] = useState<Record<string | number, boolean>>({});
 
   const addItem = useCartStore((s) => s.addItem);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -181,7 +199,7 @@ export function AITriageModal({ isOpen, onClose }: AITriageModalProps) {
                   Recommended OTC Formulations
                 </div>
                 <div className="space-y-1.5">
-                  {result.recommended_medicines.map((m: any, idx: number) => {
+                  {result.recommended_medicines.map((m: { id?: number; name?: string; dosage?: string; [key: string]: unknown }, idx: number) => {
                     const medId = m.id || idx;
                     const isAdded = Boolean(addedIds[medId]);
                     const medName = m.name || (typeof m === "string" ? m : "OTC Formulation");
@@ -200,7 +218,7 @@ export function AITriageModal({ isOpen, onClose }: AITriageModalProps) {
                             type="button"
                             onClick={async () => {
                               try {
-                                await addItem(m.id, 1);
+                                await addItem(m.id!, 1);
                                 setAddedIds((prev) => ({ ...prev, [medId]: true }));
                                 setTimeout(() => setAddedIds((prev) => ({ ...prev, [medId]: false })), 2000);
                               } catch (err: unknown) {

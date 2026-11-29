@@ -32,10 +32,27 @@ interface InventoryItem {
   is_stocked: boolean;
 }
 
+interface PharmacyOrder extends Order {
+  distance?: string;
+  items_count?: number;
+  customer_name?: string;
+  location?: string;
+}
+
+// Initial Mock / Seed Inventory items from Screenshot 4
+const defaultInventory: InventoryItem[] = [
+  { id: 101, name: "Amlong 5", generic_name: "Amlodipine 5mg", category: "Antihypertensive", price: 42, stock: 40, is_stocked: true },
+  { id: 102, name: "Mox 500", generic_name: "Amoxicillin 500mg", category: "Antibiotic", price: 60, stock: 25, is_stocked: true },
+  { id: 103, name: "Ecosprin 75", generic_name: "Aspirin 75mg", category: "Antiplatelet", price: 12, stock: 0, is_stocked: true },
+  { id: 104, name: "Atorva 10", generic_name: "Atorvastatin 10mg", category: "Lipid-lowering", price: 56, stock: 60, is_stocked: true },
+  { id: 105, name: "Augmentin 625 Duo", generic_name: "Amoxicillin + Clavulanate", category: "Antibiotic", price: 204.5, stock: 18, is_stocked: true },
+  { id: 106, name: "Dolo 650mg", generic_name: "Paracetamol", category: "Antipyretic", price: 34, stock: 120, is_stocked: true },
+];
+
 export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps) {
   const { user, logout, fetchSession } = useAuthStore();
-  const [orders, setOrders] = useState<any[]>([]);
-  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [orders, setOrders] = useState<PharmacyOrder[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>(defaultInventory);
   const [searchFilter, setSearchFilter] = useState("");
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
   const [activeStep, setActiveStep] = useState<number>(3); // 1: Accepted, 2: Packing, 3: Ready for pickup, 4: Picked up
@@ -52,18 +69,8 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
     }
   };
 
-  // Initial Mock / Seed Inventory items from Screenshot 4
-  const defaultInventory: InventoryItem[] = [
-    { id: 101, name: "Amlong 5", generic_name: "Amlodipine 5mg", category: "Antihypertensive", price: 42, stock: 40, is_stocked: true },
-    { id: 102, name: "Mox 500", generic_name: "Amoxicillin 500mg", category: "Antibiotic", price: 60, stock: 25, is_stocked: true },
-    { id: 103, name: "Ecosprin 75", generic_name: "Aspirin 75mg", category: "Antiplatelet", price: 12, stock: 0, is_stocked: true },
-    { id: 104, name: "Atorva 10", generic_name: "Atorvastatin 10mg", category: "Lipid-lowering", price: 56, stock: 60, is_stocked: true },
-    { id: 105, name: "Augmentin 625 Duo", generic_name: "Amoxicillin + Clavulanate", category: "Antibiotic", price: 204.5, stock: 18, is_stocked: true },
-    { id: 106, name: "Dolo 650mg", generic_name: "Paracetamol", category: "Antipyretic", price: 34, stock: 120, is_stocked: true },
-  ];
-
-  const fetchOrders = async () => {
-    setIsLoadingOrders(true);
+  const fetchOrders = async (showLoading = false) => {
+    if (showLoading) setIsLoadingOrders(true);
     try {
       const res = await api.orders.list();
       if (res && res.orders && res.orders.length > 0) {
@@ -72,27 +79,27 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
         // High fidelity sample order from Screenshot 4
         setOrders([
           {
-            id: "MEDI306374",
+            id: 306374,
             customer_name: "Shreyas S M",
             location: "rr nagar",
             distance: "2.5 km",
             items_count: 4,
             total_amount: 549.5,
             status: "READY_FOR_PICKUP"
-          }
+          } as unknown as Order
         ]);
       }
-    } catch (err) {
+    } catch {
       setOrders([
         {
-          id: "MEDI306374",
+          id: 306374,
           customer_name: "Shreyas S M",
           location: "rr nagar",
           distance: "2.5 km",
           items_count: 4,
           total_amount: 549.5,
           status: "READY_FOR_PICKUP"
-        }
+        } as unknown as Order
       ]);
     } finally {
       setIsLoadingOrders(false);
@@ -100,8 +107,9 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
   };
 
   useEffect(() => {
-    fetchOrders();
-    setInventory(defaultInventory);
+    queueMicrotask(() => {
+      void fetchOrders(false);
+    });
   }, []);
 
   // Inventory Stock Stepper Handlers
@@ -246,7 +254,7 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
               </span>
             </div>
             <button
-              onClick={fetchOrders}
+              onClick={() => void fetchOrders(true)}
               className="px-3.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-purple-600/20 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isLoadingOrders ? "animate-spin" : ""}`} />

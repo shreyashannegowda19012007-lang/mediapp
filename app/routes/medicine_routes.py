@@ -35,9 +35,9 @@ def search_medicines():
         conditions.append("(m.name LIKE ? ESCAPE '\\' OR m.generic_name LIKE ? ESCAPE '\\' OR m.category LIKE ? ESCAPE '\\' OR m.uses LIKE ? ESCAPE '\\')")
         params.extend([search_pattern, search_pattern, search_pattern, search_pattern])
 
-    if category:
+    if category and category.strip().lower() not in ("all", "all categories", "all items", ""):
         conditions.append("m.category = ?")
-        params.append(category)
+        params.append(category.strip())
 
     if dosage_form:
         conditions.append("m.dosage_form = ?")

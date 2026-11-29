@@ -3,15 +3,18 @@
 import React, { useState, useEffect } from "react";
 import { X, Trash2, Plus, Minus, ShieldCheck, AlertTriangle, ArrowRight, ShoppingBag, CreditCard, Banknote, Smartphone } from "lucide-react";
 import { useCartStore } from "@/store/useCartStore";
+import { useAuthStore } from "@/store/useAuthStore";
 import { api, Prescription } from "@/lib/api";
 
 interface CartDrawerProps {
   onOrderPlaced?: (orderId: number) => void;
   onOpenUploadRx?: () => void;
+  onOpenAuth?: () => void;
 }
 
-export function CartDrawer({ onOrderPlaced, onOpenUploadRx }: CartDrawerProps) {
+export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDrawerProps) {
   const { cart, isOpen, setIsOpen, updateQuantity, removeItem, clearCart } = useCartStore();
+  const { user } = useAuthStore();
   const [address, setAddress] = useState("Flat 402, Green Glen Layout, Bellandur, Bengaluru 560103");
   const [paymentMethod, setPaymentMethod] = useState<"COD" | "UPI" | "CARD">("COD");
   const [userPrescriptions, setUserPrescriptions] = useState<Prescription[]>([]);
@@ -69,6 +72,13 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx }: CartDrawerProps) {
   const isAddressValid = address.trim().length >= 10;
 
   const handleCheckout = async () => {
+    if (!user || (!user.email && !user.user_id)) {
+      setCheckoutError("Customer sign-in required: Please sign in or register to place your order.");
+      if (onOpenAuth) onOpenAuth();
+      setTimeout(() => setCheckoutError(null), 5000);
+      return;
+    }
+
     if (!isAddressValid) {
       setCheckoutError("Please provide a valid delivery address with at least 10 characters.");
       setTimeout(() => setCheckoutError(null), 4000);
@@ -91,18 +101,14 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx }: CartDrawerProps) {
       const orderNum = res.order_number || res.order?.order_number || `ORD-${res.order_id || res.order?.id}`;
       const orderId = res.order_id || res.order?.id || 1;
 
-      // Execute authorized digital payment verification for non-COD payment modes
+      // Execute authorized digital payment verification for non-COD payment modes (fail-closed)
       if (paymentMethod === "UPI" || paymentMethod === "CARD") {
-        try {
-          await api.payments.createOrder(orderId);
-          await api.payments.verify(orderId, {
-            razorpay_payment_id: `pay_sim_${Date.now()}`,
-            razorpay_order_id: `order_sim_${orderId}`,
-            razorpay_signature: "sig_verified_autorun",
-          });
-        } catch (payErr) {
-          console.warn("Digital payment verification auto-fallback:", payErr);
-        }
+        await api.payments.createOrder(orderId);
+        await api.payments.verify(orderId, {
+          razorpay_payment_id: `pay_sim_${Date.now()}`,
+          razorpay_order_id: `order_sim_${orderId}`,
+          razorpay_signature: "sig_verified_autorun",
+        });
       }
 
       setOrderSuccess(orderNum);

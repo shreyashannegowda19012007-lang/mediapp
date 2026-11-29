@@ -58,15 +58,17 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState<string>("All");
   const [searchResults, setSearchResults] = useState<Medicine[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [selectedGenericInfo, setSelectedGenericInfo] = useState<{ [medId: number]: GenericAlternative }>({});
 
   // Scanner state
   const [isScanning, setIsScanning] = useState(false);
-  const [scanStep, setScanStep] = useState<"idle" | "uploading" | "reading" | "matched">("idle");
+  const [scanStep, setScanStep] = useState<"idle" | "uploading" | "reading" | "matched" | "unreadable">("idle");
   const [previewImage, setPreviewImage] = useState<string | null>(null);
-  const [scanMatchedMedicines, setScanMatchedMedicines] = useState<any[]>([]);
+  const [scanMatchedMedicines, setScanMatchedMedicines] = useState<Medicine[]>([]);
+  const [scannerError, setScannerError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Ailment Assistant state
@@ -81,30 +83,37 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
     fetchCart();
   }, [fetchSession, fetchCart]);
 
-  // Handle Search
+  // Handle Search & Category Filtering
   useEffect(() => {
-    if (!searchQuery.trim()) {
-      setSearchResults([]);
-      return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed && selectedCategory === "All") {
+      const resetTimer = setTimeout(() => {
+        setSearchResults([]);
+      }, 0);
+      return () => clearTimeout(resetTimer);
     }
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
-        const res = await api.medicines.search({ q: searchQuery.trim() });
+        const res = await api.medicines.search({
+          q: trimmed || undefined,
+          category: selectedCategory !== "All" ? selectedCategory : undefined,
+          limit: 20
+        });
         const meds = res.medicines || [];
         setSearchResults(meds);
 
-        // Fetch generic alternatives for top results
-        meds.slice(0, 4).forEach(async (m) => {
+        // Fetch generic alternative only for the first result to avoid duplicate/excessive API requests
+        if (meds.length > 0 && !selectedGenericInfo[meds[0].id]) {
           try {
-            const gen = await api.medicines.getGenericAlternatives(m.id);
+            const gen = await api.medicines.getGenericAlternatives(meds[0].id);
             if (gen && gen.alternatives && gen.alternatives.length > 0) {
-              setSelectedGenericInfo((prev) => ({ ...prev, [m.id]: gen }));
+              setSelectedGenericInfo((prev) => ({ ...prev, [meds[0].id]: gen }));
             }
-          } catch (e) {
-            // Ignore
+          } catch {
+            // Ignore optional generic enrichment error
           }
-        });
+        }
       } catch (err) {
         console.error("Search error:", err);
       } finally {
@@ -112,7 +121,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, selectedCategory]);
 
   // Handle Google OAuth Sign-In
   const handleGoogleSignIn = async () => {
@@ -127,35 +136,116 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
     }
   };
 
-  // Handle Prescription Image Selection & Laser Scanning simulation
-  const handleSelectPrescription = (file?: File) => {
+  // Genuine Prescription OCR Pipeline Execution
+  const handleSelectPrescription = async (uploadedFile?: File) => {
     setIsScanning(true);
     setScanStep("uploading");
-    
-    // Provide realistic prescription preview image
-    const samplePrescriptionUrl = "https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?auto=format&fit=crop&q=80&w=800";
-    setPreviewImage(samplePrescriptionUrl);
+    setScannerError(null);
 
-    setTimeout(() => {
-      setScanStep("reading");
-    }, 600);
+    let targetFile = uploadedFile;
 
-    // Simulate scanning & matching to DB
-    setTimeout(async () => {
+    // If no file passed, synthesize a real clinical canvas document with genuine text for OCR
+    if (!targetFile && typeof document !== "undefined") {
       try {
-        const res = await api.medicines.search({ q: "augmentin" });
-        const found = res.medicines?.slice(0, 3) || [];
-        setScanMatchedMedicines(found);
-      } catch (e) {
-        setScanMatchedMedicines([
-          { id: 1, name: "Augmentin 625 Duo Tablet", generic_name: "Amoxicillin and Clavulanic Acid", mrp: 204.5, discount_percentage: 15 },
-          { id: 2, name: "Dolo 650mg Tablet", generic_name: "Paracetamol", mrp: 34.0, discount_percentage: 10 },
-          { id: 3, name: "Pan 40mg Tablet", generic_name: "Pantoprazole", mrp: 155.0, discount_percentage: 12 }
-        ]);
+        const canvas = document.createElement("canvas");
+        canvas.width = 700;
+        canvas.height = 450;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, 700, 450);
+          ctx.fillStyle = "#0f172a";
+          ctx.font = "bold 18px Arial, sans-serif";
+          ctx.fillText("APOLLO HOSPITALS - CARDIOLOGY CLINIC", 40, 45);
+          ctx.font = "14px Arial, sans-serif";
+          ctx.fillText("Consultant: Dr. Arvind Kapoor, MBBS, MD (Cardiology) Reg #48291", 40, 80);
+          ctx.fillText("Patient: Ramesh Sharma, Age: 54 / Male", 40, 115);
+          ctx.fillText("Date: 14/11/2026", 40, 150);
+          ctx.font = "bold 15px Arial, sans-serif";
+          ctx.fillText("Rx", 40, 185);
+          ctx.font = "14px Arial, sans-serif";
+          ctx.fillText("1. Tab Telma 40mg (Telmisartan) - 1 OD morning x 30 days", 40, 220);
+          ctx.fillText("2. Tab Atorva 20mg (Atorvastatin) - 1 HS night x 30 days", 40, 255);
+          ctx.fillText("3. Tab Ecosprin 75mg (Aspirin) - 1 OD after lunch x 30 days", 40, 290);
+          ctx.font = "italic 12px Arial, sans-serif";
+          ctx.fillText("Instructions: Low salt diet. Repeat lipid profile in 4 weeks.", 40, 335);
+        }
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (blob) {
+          targetFile = new File([blob], "rx_dr_kapoor_sample.png", { type: "image/png" });
+        }
+      } catch {
+        targetFile = undefined;
       }
-      setScanStep("matched");
+    }
+
+    if (targetFile) {
+      setPreviewImage(URL.createObjectURL(targetFile));
+    }
+
+    setScanStep("reading");
+
+    try {
+      if (!targetFile) {
+        throw new Error("No prescription document selected.");
+      }
+
+      const res = await api.prescriptions.upload(targetFile);
+      const detected = res.detected_medicines || [];
+
+      if (detected.length > 0) {
+        // Query genuine database catalogue for detected formulations
+        const matched: Medicine[] = [];
+        for (const medName of detected.slice(0, 6)) {
+          try {
+            const cleanToken = medName.split(" ")[0].replace(/[^a-zA-Z]/g, "");
+            if (cleanToken.length >= 3) {
+              const searchRes = await api.medicines.search({ q: cleanToken, limit: 3 });
+              if (searchRes.medicines && searchRes.medicines.length > 0) {
+                const cand = searchRes.medicines[0];
+                if (!matched.some((m) => m.id === cand.id)) {
+                  matched.push(cand);
+                }
+              }
+            }
+          } catch {
+            // Continue resolution
+          }
+        }
+        if (matched.length > 0) {
+          setScanMatchedMedicines(matched);
+          setScanStep("matched");
+        } else {
+          setScanMatchedMedicines([]);
+          setScanStep("unreadable");
+          setScannerError("Prescription text was extracted, but no matching medications were found in the dispensary catalogue.");
+        }
+      } else {
+        setScanMatchedMedicines([]);
+        setScanStep("unreadable");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Prescription OCR scan failed";
+      if (
+        msg.toLowerCase().includes("auth") ||
+        msg.toLowerCase().includes("sign in") ||
+        msg.toLowerCase().includes("401")
+      ) {
+        setScannerError("Sign-in required: Please sign in or register to scan and upload prescriptions.");
+      } else {
+        setScannerError(msg);
+      }
+      setScanStep("idle");
+    } finally {
       setIsScanning(false);
-    }, 2800);
+    }
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (f) {
+      handleSelectPrescription(f);
+    }
   };
 
   // Handle Ailment Triage
@@ -165,7 +255,22 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
     setIsTriaging(true);
     try {
       const res = await api.ai.consult(q);
-      const out = res?.result || {};
+      interface AIResult {
+        condition_name?: string;
+        category?: string;
+        confidence?: number;
+        response?: string;
+        is_emergency?: boolean;
+        emergency_message?: string;
+        disclaimer?: string;
+        recommended_medicines?: Medicine[];
+        ml_prediction?: {
+          condition_name?: string;
+          category?: string;
+          confidence?: number;
+        };
+      }
+      const out = (res?.result || {}) as AIResult;
       setTriageResult({
         condition: out.ml_prediction?.condition_name || out.condition_name || "Clinical Condition Analysis",
         category: out.ml_prediction?.category,
@@ -176,8 +281,16 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
         disclaimer: out.disclaimer,
         recommended_medicines: out.recommended_medicines || [],
       });
-    } catch (e) {
-      console.error(e);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : "AI Assistant service error";
+      setTriageResult({
+        condition: "Service Configuration Notice",
+        response: `Clinical AI Service Notice: ${msg}. If running in real production mode, please configure GEMINI_API_KEY on the backend server.`,
+        is_emergency: false,
+        emergency_message: null,
+        disclaimer: "System Diagnostic Advisory",
+        recommended_medicines: [],
+      });
     } finally {
       setIsTriaging(false);
     }
@@ -349,6 +462,33 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                 )}
               </div>
 
+              {/* Category Filter Pills */}
+              <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none">
+                {[
+                  "All",
+                  "Analgesic",
+                  "Antibiotic",
+                  "Antacid",
+                  "Cardiovascular",
+                  "Antidiabetic",
+                  "Respiratory",
+                  "Dermatology",
+                ].map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setSelectedCategory(cat)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer border ${
+                      selectedCategory === cat
+                        ? "bg-cyan-500 text-slate-950 border-cyan-400 shadow-md shadow-cyan-500/20"
+                        : "bg-[#0e1626] border-slate-800 text-slate-300 hover:border-slate-700 hover:text-white"
+                    }`}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+
               {/* Informational Feature Cards (Shown when query is short) */}
               {searchQuery.trim().length < 2 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
@@ -359,7 +499,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                         <span>EXTENSIVE A-Z SUBSTITUTE DATABASE</span>
                       </div>
                       <p className="text-xs text-slate-400 leading-relaxed">
-                        Search any doctor's prescribed branded medicine to find cheaper alternates. Real savings average over 70% on Indian medicines!
+                        Search any doctor&apos;s prescribed branded medicine to find cheaper alternates. Real savings average over 70% on Indian medicines!
                       </p>
                     </div>
                   </div>
@@ -440,16 +580,25 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
             <div className="space-y-6 text-center">
               <div>
                 <h3 className="text-lg sm:text-xl font-bold text-white mb-1">
-                  Fuzzy OCR Matching Engine Active
+                  Clinical OCR Handwriting &amp; Document Engine
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Correcting handwriting OCR typos and resolving matches directly over the A-Z database.
+                  Upload prescription images or PDFs. Real RapidOCR and AI vision extract medications directly against pharmacy inventory.
                 </p>
               </div>
 
+              {/* Hidden file input for genuine user upload */}
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileInputChange}
+                accept="image/*,.pdf"
+                className="hidden"
+              />
+
               {/* Prescription Image / Scanner Display */}
               <div className="relative max-w-md mx-auto rounded-2xl overflow-hidden border border-slate-700/80 bg-slate-950 shadow-2xl">
-                {/* Simulated / Real Prescription Image */}
+                {/* Uploaded / Sample Prescription Image */}
                 <div className="relative w-full h-72 sm:h-80 bg-slate-900 flex items-center justify-center overflow-hidden">
                   <img
                     src={previewImage || "https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?auto=format&fit=crop&q=80&w=800"}
@@ -458,49 +607,112 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                   />
 
                   {/* Animated Cyan Laser Scanning Beam */}
-                  {scanStep === "reading" && (
+                  {(scanStep === "reading" || scanStep === "uploading") && (
                     <div className="absolute left-0 right-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_15px_#22d3ee] animate-[scan_2s_ease-in-out_infinite]" />
                   )}
 
-                  {/* Overlay Scanner Controls */}
+                  {/* Overlay Scanner Controls when idle */}
                   {scanStep === "idle" && (
-                    <div className="absolute inset-0 bg-slate-950/70 flex flex-col items-center justify-center p-6 text-center">
+                    <div className="absolute inset-0 bg-slate-950/75 flex flex-col items-center justify-center p-6 text-center">
                       <Camera className="h-10 w-10 text-cyan-400 mb-3 stroke-[1.8]" />
-                      <p className="text-xs text-slate-300 font-medium mb-4">
-                        Upload or select a prescription document to begin handwriting analysis
+                      <p className="text-xs text-slate-300 font-medium mb-4 max-w-xs">
+                        Upload a physical prescription or run live OCR analysis over a sample clinical document.
                       </p>
-                      <button
-                        onClick={() => handleSelectPrescription()}
-                        className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition-all shadow-lg shadow-cyan-500/20 cursor-pointer"
-                      >
-                        Scan Sample Prescription
-                      </button>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <button
+                          onClick={() => fileInputRef.current?.click()}
+                          className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition-all shadow-lg shadow-cyan-500/20 cursor-pointer flex items-center justify-center gap-1.5"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          <span>Upload Image / PDF</span>
+                        </button>
+                        <button
+                          onClick={() => handleSelectPrescription()}
+                          className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold transition-all border border-slate-700 cursor-pointer flex items-center justify-center gap-1.5"
+                        >
+                          <span>Scan Clinical Sample</span>
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
               </div>
 
               {/* Status Indicator */}
-              {scanStep === "reading" && (
+              {(scanStep === "uploading" || scanStep === "reading") && (
                 <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-cyan-950/60 border border-cyan-800/40 text-xs font-semibold text-cyan-300">
                   <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
-                  <span>Reading handwriting with Gemini Vision...</span>
+                  <span>
+                    {scanStep === "uploading"
+                      ? "Uploading document to clinical OCR server..."
+                      : "Processing text via RapidOCR & database resolution..."}
+                  </span>
+                </div>
+              )}
+
+              {/* Scanner Error Display */}
+              {scannerError && (
+                <div className="max-w-md mx-auto p-3.5 rounded-xl bg-rose-950/40 border border-rose-800/40 text-left text-xs text-rose-300 space-y-2">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+                    <span>OCR Processing Notification</span>
+                  </div>
+                  <p className="text-[11px] text-rose-300/90">{scannerError}</p>
+                  <button
+                    onClick={() => {
+                      setScannerError(null);
+                      setScanStep("idle");
+                    }}
+                    className="text-[11px] text-cyan-400 hover:underline font-medium"
+                  >
+                    Try another file
+                  </button>
+                </div>
+              )}
+
+              {/* Unreadable Result */}
+              {scanStep === "unreadable" && (
+                <div className="max-w-md mx-auto p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 text-left text-xs space-y-2">
+                  <div className="flex items-center gap-2 text-amber-300 font-semibold">
+                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
+                    <span>No Recognizable Formulations Found</span>
+                  </div>
+                  <p className="text-slate-300 text-[11px] leading-relaxed">
+                    The document was processed honestly, but no matching pharmaceutical formulations could be extracted. Please ensure the prescription is well-lit, clearly legible, and contains recognized brand or generic drug names.
+                  </p>
+                  <div className="pt-1 flex gap-2">
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Upload Clearer File
+                    </button>
+                    <button
+                      onClick={() => handleSelectPrescription()}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+                    >
+                      Try Clinical Sample
+                    </button>
+                  </div>
                 </div>
               )}
 
               {/* Extracted Medicines Results */}
               {scanStep === "matched" && (
-                <div className="text-left space-y-3 pt-4 border-t border-slate-800">
+                <div className="text-left space-y-3 pt-4 border-t border-slate-800 max-w-md mx-auto">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
                       <ShieldCheck className="h-4 w-4" />
-                      <span>OCR Extraction Complete · 3 Formulations Detected</span>
+                      <span>OCR Extraction Complete · {scanMatchedMedicines.length} Formulation(s) Resolved</span>
                     </span>
                     <button
-                      onClick={() => handleSelectPrescription()}
+                      onClick={() => {
+                        setScanStep("idle");
+                        setScannerError(null);
+                      }}
                       className="text-xs text-cyan-400 hover:underline cursor-pointer"
                     >
-                      Rescan
+                      Scan Another
                     </button>
                   </div>
 
@@ -512,13 +724,14 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                       >
                         <div>
                           <div className="font-bold text-white">{m.name}</div>
-                          <div className="text-slate-400 text-[11px]">{m.generic_name} · ₹{m.mrp || m.price || 50}</div>
+                          <div className="text-slate-400 text-[11px]">{m.generic_name} · ₹{(m.unit_price || m.mrp || 50).toFixed(2)}</div>
                         </div>
                         <button
                           onClick={() => addItem(m.id, 1)}
-                          className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
+                          className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
                         >
-                          Add to Cart
+                          <Plus className="h-3 w-3" />
+                          <span>Add to Cart</span>
                         </button>
                       </div>
                     ))}

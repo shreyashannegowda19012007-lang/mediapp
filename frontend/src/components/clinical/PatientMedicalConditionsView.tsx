@@ -22,6 +22,39 @@ import { useAuthStore } from "@/store/useAuthStore";
 import { AuthModal } from "@/components/auth/AuthModal";
 import { clsx } from "clsx";
 
+interface RecommendedMedicine {
+  id: number;
+  name?: string;
+  generic_name?: string;
+  dosage?: string;
+  dosage_form?: string;
+  strength?: string;
+  unit_price?: number;
+  mrp?: number;
+  in_stock?: boolean;
+  stock_quantity?: number;
+  is_available?: boolean;
+  requires_cold_chain?: boolean;
+  prescription_required?: boolean;
+  [key: string]: unknown;
+}
+
+interface ClinicalResult {
+  condition_name?: string;
+  condition?: string;
+  category?: string;
+  confidence?: number;
+  clinical_guidance?: string;
+  response?: string;
+  advice?: string;
+  summary?: string;
+  disclaimer?: string;
+  is_emergency?: boolean;
+  emergency_message?: string;
+  recommended_medicines?: RecommendedMedicine[];
+  [key: string]: unknown;
+}
+
 interface PatientMedicalConditionsViewProps {
   onNavigateToCatalogue?: (searchQuery?: string) => void;
 }
@@ -31,7 +64,7 @@ export function PatientMedicalConditionsView({
 }: PatientMedicalConditionsViewProps) {
   const [query, setQuery] = useState("");
   const [isLoading, setIsLoading] = useState(false);
-  const [result, setResult] = useState<any | null>(null);
+  const [result, setResult] = useState<ClinicalResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [addedIds, setAddedIds] = useState<Record<number, boolean>>({});
   const [showAuthModal, setShowAuthModal] = useState(false);
@@ -71,7 +104,7 @@ export function PatientMedicalConditionsView({
     }
   };
 
-  const handleAddToCart = async (med: any) => {
+  const handleAddToCart = async (med: RecommendedMedicine) => {
     if (!isAuthenticated) {
       setShowAuthModal(true);
       return;
@@ -243,9 +276,9 @@ export function PatientMedicalConditionsView({
 
               {/* Medicines Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {result.recommended_medicines.map((med: any) => {
+                {result.recommended_medicines.map((med: RecommendedMedicine) => {
                   const isAdded = Boolean(addedIds[med.id]);
-                  const inStock = med.in_stock ?? (med.stock_quantity > 0);
+                  const inStock = med.in_stock ?? ((med.stock_quantity ?? 0) > 0);
 
                   return (
                     <div
@@ -268,7 +301,7 @@ export function PatientMedicalConditionsView({
                           {inStock ? (
                             <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                              <span>In Stock ({med.stock_quantity} units)</span>
+                              <span>In Stock ({med.stock_quantity ?? 0} units)</span>
                             </span>
                           ) : (
                             <span className="text-[10px] font-semibold text-rose-600 dark:text-rose-400">
@@ -297,9 +330,9 @@ export function PatientMedicalConditionsView({
                             <span className="text-base font-black text-slate-900 dark:text-slate-100">
                               ₹{(med.unit_price || med.mrp || 0).toFixed(2)}
                             </span>
-                            {med.mrp > (med.unit_price || med.mrp) && (
+                            {(med.mrp ?? 0) > (med.unit_price || med.mrp || 0) && (
                               <span className="text-xs text-slate-400 line-through">
-                                ₹{med.mrp.toFixed(2)}
+                                ₹{(med.mrp ?? 0).toFixed(2)}
                               </span>
                             )}
                           </div>
@@ -354,7 +387,7 @@ export function PatientMedicalConditionsView({
 
           {/* Regulatory Disclaimer */}
           <div className="p-3.5 rounded-2xl bg-slate-100/70 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-[11px] leading-relaxed">
-            <strong>Clinical Safety Disclaimer:</strong> This symptom guidance engine is an automated informational triage aid. It does not replace clinical consultation with a licensed physician. Prescription (Rx) formulations require an authorized doctor's prescription verified by our licensed dispensary pharmacists prior to dispatch.
+            <strong>Clinical Safety Disclaimer:</strong> This symptom guidance engine is an automated informational triage aid. It does not replace clinical consultation with a licensed physician. Prescription (Rx) formulations require an authorized doctor&apos;s prescription verified by our licensed dispensary pharmacists prior to dispatch.
           </div>
         </div>
       )}

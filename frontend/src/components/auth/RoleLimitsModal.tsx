@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
   ShieldCheck,
@@ -25,13 +25,11 @@ interface RoleLimitsModalProps {
   onRoleSwitched?: (role: RoleType) => void;
 }
 
-export function RoleLimitsModal({ isOpen, onClose, onRoleSwitched }: RoleLimitsModalProps) {
-  const [mounted, setMounted] = useState(false);
-  const { user, activeRole, switchRole, isLoading } = useAuthStore();
+const emptySubscribe = () => () => {};
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+export function RoleLimitsModal({ isOpen, onClose, onRoleSwitched }: RoleLimitsModalProps) {
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const { user, activeRole, switchRole, isLoading } = useAuthStore();
 
   useEffect(() => {
     if (!isOpen) return;

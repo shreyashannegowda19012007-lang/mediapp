@@ -14,7 +14,7 @@ import {
   Clock,
   ShieldCheck
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, Order } from "@/lib/api";
 import { useAuthStore } from "@/store/useAuthStore";
 
 interface DeliveryPortalViewProps {
@@ -42,19 +42,19 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
     }
   };
 
-  const [availableDeliveries, setAvailableDeliveries] = useState<any[]>([]);
-  const [activeOrder, setActiveOrder] = useState<any | null>(null);
+  const [availableDeliveries, setAvailableDeliveries] = useState<Order[]>([]);
+  const [activeOrder, setActiveOrder] = useState<Order | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [otpInput, setOtpInput] = useState("");
   const [isVerifyingOtp, setIsVerifyingOtp] = useState(false);
   const [otpFeedback, setOtpFeedback] = useState<string | null>(null);
 
-  const fetchDeliveries = async () => {
-    setIsRefreshing(true);
+  const fetchDeliveries = async (showRefresh = false) => {
+    if (showRefresh) setIsRefreshing(true);
     try {
       const avail = await api.delivery.getAvailableRuns();
       setAvailableDeliveries(avail.orders || []);
-    } catch (e) {
+    } catch {
       // Keep state
     } finally {
       setIsRefreshing(false);
@@ -62,10 +62,12 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
   };
 
   useEffect(() => {
-    fetchDeliveries();
+    queueMicrotask(() => {
+      void fetchDeliveries(false);
+    });
   }, []);
 
-  const handleClaim = async (orderId: string) => {
+  const handleClaim = async (orderId: string | number) => {
     try {
       await api.delivery.acceptRun(orderId);
       await fetchDeliveries();
@@ -74,7 +76,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
     }
   };
 
-  const handlePickup = async (orderId: string) => {
+  const handlePickup = async (orderId: string | number) => {
     try {
       await api.delivery.pickup(orderId);
       await fetchDeliveries();
@@ -83,7 +85,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
     }
   };
 
-  const handleStartTransit = async (orderId: string) => {
+  const handleStartTransit = async (orderId: string | number) => {
     try {
       await api.delivery.markInTransit(orderId);
       await fetchDeliveries();
@@ -107,8 +109,9 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
       }));
       setOtpInput("");
       await fetchDeliveries();
-    } catch (err: any) {
-      setOtpFeedback(err.message || "Invalid OTP code. Please ask the patient for the 6-digit verification code.");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Invalid OTP code. Please ask the patient for the 6-digit verification code.";
+      setOtpFeedback(msg);
     } finally {
       setIsVerifyingOtp(false);
     }
@@ -193,7 +196,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              TODAY'S PAYOUT
+              TODAY&apos;S PAYOUT
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-emerald-400">
               ₹{metrics.today_payout}
@@ -227,7 +230,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
               Pending deliveries nearby
             </span>
             <button
-              onClick={fetchDeliveries}
+              onClick={() => void fetchDeliveries(true)}
               className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-xs flex items-center gap-1.5 transition-all shadow-md shadow-amber-600/20 cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />

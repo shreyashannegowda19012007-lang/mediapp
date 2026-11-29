@@ -5,7 +5,7 @@ Pharmacy, Delivery, and Admin portals.
 """
 import json
 from flask import Blueprint, request, jsonify, session
-from app.services.auth_service import login_required
+from app.services.auth_service import login_required, roles_required
 from app.services.order_service import OrderService
 from app.database import query_db, get_db
 
@@ -32,6 +32,7 @@ def format_order_response(o, user_id=None, role=None):
 
 @order_bp.route("", methods=["POST"])
 @login_required
+@roles_required("customer")
 def create_order():
     """
     Creates an order from current cart or explicitly supplied items.

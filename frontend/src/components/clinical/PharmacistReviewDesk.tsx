@@ -27,7 +27,7 @@ import { clsx } from "clsx";
 export function PharmacistReviewDesk() {
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [selectedRx, setSelectedRx] = useState<Prescription | null>(null);
-  const [linkedOrder, setLinkedOrder] = useState<any | null>(null);
+  const [linkedOrder, setLinkedOrder] = useState<Order | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [invertColors, setInvertColors] = useState(false);
@@ -60,7 +60,7 @@ export function PharmacistReviewDesk() {
   const reloadLinkedOrder = async (rxId: number) => {
     try {
       const res = await api.pharmacy.getPendingOrders();
-      const match = (res.orders || []).find((o: any) => o.prescription_id === rxId);
+      const match = (res.orders || []).find((o) => o.prescription_id === rxId);
       setLinkedOrder(match || null);
     } catch {
       setLinkedOrder(null);
@@ -88,23 +88,25 @@ export function PharmacistReviewDesk() {
   };
 
   useEffect(() => {
-    setRotation(0);
-    setPanOffset({ x: 0, y: 0 });
-    if (selectedRx) {
-      reloadLinkedOrder(selectedRx.id);
-      const initialMeds =
-        selectedRx.detected_medicines ||
-        (selectedRx as unknown as { extracted_medicines?: string[] }).extracted_medicines ||
-        [];
-      setApprovedMeds([...initialMeds]);
-      if (selectedRx.status === "verified") {
-        setChecklist({ councilSeal: true, dateValid: true, dosageSafe: true });
+    queueMicrotask(() => {
+      setRotation(0);
+      setPanOffset({ x: 0, y: 0 });
+      if (selectedRx) {
+        reloadLinkedOrder(selectedRx.id);
+        const initialMeds =
+          selectedRx.detected_medicines ||
+          (selectedRx as unknown as { extracted_medicines?: string[] }).extracted_medicines ||
+          [];
+        setApprovedMeds([...initialMeds]);
+        if (selectedRx.status === "verified") {
+          setChecklist({ councilSeal: true, dateValid: true, dosageSafe: true });
+        } else {
+          setChecklist({ councilSeal: false, dateValid: false, dosageSafe: false });
+        }
       } else {
-        setChecklist({ councilSeal: false, dateValid: false, dosageSafe: false });
+        setLinkedOrder(null);
       }
-    } else {
-      setLinkedOrder(null);
-    }
+    });
   }, [selectedRx?.id]);
 
   useEffect(() => {
@@ -327,13 +329,18 @@ export function PharmacistReviewDesk() {
           >
             {selectedRx ? (
               (() => {
-                const token = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+                const token =
+                  typeof window !== "undefined"
+                    ? localStorage.getItem("mediapp_token") ||
+                      sessionStorage.getItem("mediapp_token") ||
+                      localStorage.getItem("token")
+                    : null;
                 const rxFileUrl = `/api/prescriptions/${selectedRx.id}/file${token ? `?token=${encodeURIComponent(token)}` : ""}`;
                 const isPdf = Boolean(
                   selectedRx.mime_type === "application/pdf" ||
                   (selectedRx.original_filename && selectedRx.original_filename.toLowerCase().endsWith(".pdf")) ||
-                  ((selectedRx as any).file_path && (selectedRx as any).file_path.toLowerCase().endsWith(".pdf")) ||
-                  ((selectedRx as any).file_url && (selectedRx as any).file_url.toLowerCase().endsWith(".pdf"))
+                  ((selectedRx as unknown as { file_path?: string }).file_path && (selectedRx as unknown as { file_path?: string }).file_path!.toLowerCase().endsWith(".pdf")) ||
+                  ((selectedRx as unknown as { file_url?: string }).file_url && (selectedRx as unknown as { file_url?: string }).file_url!.toLowerCase().endsWith(".pdf"))
                 );
 
                 return (
@@ -696,15 +703,15 @@ export function PharmacistReviewDesk() {
                       <span>Linked Patient Order • #{linkedOrder.id}</span>
                     </span>
                     <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
-                      {linkedOrder.order_status}
+                      {linkedOrder.order_status || linkedOrder.status}
                     </span>
                   </div>
                   <div className="text-xs text-slate-600 dark:text-slate-400 flex items-center justify-between">
-                    <span>Patient Delivery OTP: <strong className="font-mono text-slate-800 dark:text-slate-200">{linkedOrder.delivery_otp || 'Registered'}</strong></span>
-                    <span>Amount: ₹{linkedOrder.total_amount}</span>
+                    <span>Patient Delivery OTP: <strong className="font-mono text-slate-800 dark:text-slate-200">{String(linkedOrder.delivery_otp || 'Registered')}</strong></span>
+                    <span>Amount: ₹{String(linkedOrder.total_amount)}</span>
                   </div>
                   <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                    {(linkedOrder.order_status === "PRESCRIPTION_VERIFIED" || linkedOrder.order_status === "ACCEPTED") && (
+                    {(linkedOrder.order_status === "PRESCRIPTION_VERIFIED" || linkedOrder.order_status === "ACCEPTED" || linkedOrder.status === "ACCEPTED") && (
                       <button
                         type="button"
                         id="btn-pack-order"
@@ -716,7 +723,7 @@ export function PharmacistReviewDesk() {
                         <span>Allocate Inventory & Pack (PREPARING)</span>
                       </button>
                     )}
-                    {linkedOrder.order_status === "PREPARING" && (
+                    {(linkedOrder.order_status === "PREPARING" || linkedOrder.status === "PREPARING") && (
                       <button
                         type="button"
                         id="btn-dispatch-order"

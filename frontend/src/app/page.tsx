@@ -8,6 +8,8 @@ import { AdminPortalView } from "@/components/portals/AdminPortalView";
 import { DeliveryPortalView } from "@/components/portals/DeliveryPortalView";
 import { CartDrawer } from "@/components/cart/CartDrawer";
 import { RxUploadModal } from "@/components/prescriptions/RxUploadModal";
+import { AccessRestricted } from "@/components/auth/AccessRestricted";
+import { AuthModal } from "@/components/auth/AuthModal";
 import { useAuthStore } from "@/store/useAuthStore";
 import { useCartStore } from "@/store/useCartStore";
 
@@ -16,60 +18,81 @@ export type PortalType = "landing" | "customer" | "pharmacy" | "admin" | "delive
 export default function Home() {
   const [currentPortal, setCurrentPortal] = useState<PortalType>("landing");
   const [isRxModalOpen, setIsRxModalOpen] = useState(false);
+  const [showAuthModal, setShowAuthModal] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const { fetchSession, switchRole } = useAuthStore();
-  const { fetchCart, isOpen: isCartOpen, setIsOpen: setIsCartOpen } = useCartStore();
+  const { user, fetchSession, switchRole } = useAuthStore();
+  const { fetchCart, setIsOpen: setIsCartOpen } = useCartStore();
 
   useEffect(() => {
-    // Check for Google OAuth callback parameters
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      const loginSuccess = params.get("login_success");
-      const token = params.get("token");
-      const role = params.get("role");
-      const authError = params.get("auth_error");
+    if (typeof window === "undefined") return;
 
-      const portalParam = params.get("portal");
-      if (portalParam && ["customer", "pharmacy", "admin", "delivery"].includes(portalParam.toLowerCase())) {
-        setCurrentPortal(portalParam.toLowerCase() as PortalType);
+    const params = new URLSearchParams(window.location.search);
+    const loginSuccess = params.get("login_success");
+    const token = params.get("token");
+    const role = params.get("role");
+    const authError = params.get("auth_error");
+    const portalParam = params.get("portal");
+
+    if (token) {
+      localStorage.setItem("mediapp_token", token);
+    }
+
+    let initialPortal: PortalType = "landing";
+
+    if (portalParam && ["customer", "pharmacy", "admin", "delivery"].includes(portalParam.toLowerCase())) {
+      initialPortal = portalParam.toLowerCase() as PortalType;
+      localStorage.setItem("mediapp_active_portal", initialPortal);
+    } else if (loginSuccess) {
+      if (role && ["customer", "pharmacy", "admin", "delivery"].includes(role.toLowerCase())) {
+        initialPortal = role.toLowerCase() as PortalType;
+      } else {
+        initialPortal = "customer";
       }
-
-      if (token) {
-        localStorage.setItem("mediapp_token", token);
-      }
-
-      if (loginSuccess) {
-        if (role === "customer" || !role) {
-          setCurrentPortal("customer");
-        } else if (role === "pharmacy" || role === "delivery" || role === "admin") {
-          setCurrentPortal(role as PortalType);
-        }
-        fetchSession();
-        fetchCart();
-        window.history.replaceState({}, document.title, window.location.pathname);
-      } else if (authError) {
-        setAuthNotice(authError);
-        console.warn("MediApp Auth Notice:", authError);
-        window.history.replaceState({}, document.title, window.location.pathname);
+      localStorage.setItem("mediapp_active_portal", initialPortal);
+    } else {
+      const savedPortal = localStorage.getItem("mediapp_active_portal");
+      if (savedPortal && ["customer", "pharmacy", "admin", "delivery"].includes(savedPortal.toLowerCase())) {
+        initialPortal = savedPortal.toLowerCase() as PortalType;
       }
     }
 
-    fetchSession().then(() => {
-      if (typeof window !== "undefined" && localStorage.getItem("mediapp_token")) {
-        fetchCart();
+    queueMicrotask(() => {
+      setCurrentPortal(initialPortal);
+      if (authError) {
+        setAuthNotice(authError);
       }
+    });
+
+    if (loginSuccess || authError || token) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
+    // Restore authenticated session and persistent cart concurrently
+    fetchSession().finally(() => {
+      fetchCart();
     });
   }, [fetchSession, fetchCart]);
 
   const handleSelectPortal = async (portal: "customer" | "pharmacy" | "admin" | "delivery") => {
     setCurrentPortal(portal);
-    // Align active role in auth store
+    if (typeof window !== "undefined") {
+      localStorage.setItem("mediapp_active_portal", portal);
+    }
     try {
       await switchRole(portal);
-    } catch (e) {
+    } catch {
       // Ignore
     }
   };
+
+  const handleBackToPortals = () => {
+    setCurrentPortal("landing");
+    if (typeof window !== "undefined") {
+      localStorage.setItem("mediapp_active_portal", "landing");
+    }
+  };
+
+  const isAdminAuthorized = Boolean(user && user.role === "admin");
 
   return (
     <div className="min-h-screen bg-[#070b14] text-slate-100 font-sans">
@@ -94,24 +117,33 @@ export default function Home() {
       {/* 2. Customer Portal (A-Z Brand Search, AI Scanner, AI Ailment Specialist) */}
       {currentPortal === "customer" && (
         <CustomerPortalView
-          onBackToPortals={() => setCurrentPortal("landing")}
+          onBackToPortals={handleBackToPortals}
           onOpenCart={() => setIsCartOpen(true)}
         />
       )}
 
       {/* 3. Pharmacy Partner Portal (Live GPS Orders, Stepper & Daily Inventory) */}
       {currentPortal === "pharmacy" && (
-        <PharmacyPortalView onBackToPortals={() => setCurrentPortal("landing")} />
+        <PharmacyPortalView onBackToPortals={handleBackToPortals} />
       )}
 
-      {/* 4. Admin Portal (Live Feed, Stats, Partner Pharmacies List & Management) */}
+      {/* 4. Admin Portal (Live Feed, Stats, Partner Pharmacies List & Management) - Auth Protected */}
       {currentPortal === "admin" && (
-        <AdminPortalView onBackToPortals={() => setCurrentPortal("landing")} />
+        isAdminAuthorized ? (
+          <AdminPortalView onBackToPortals={handleBackToPortals} />
+        ) : (
+          <AccessRestricted
+            attemptedTab="Hospital Administrator"
+            currentRole={user?.role || "customer"}
+            onResetToDefault={handleBackToPortals}
+            onOpenRoleModal={() => setShowAuthModal(true)}
+          />
+        )
       )}
 
       {/* 5. Delivery Partner Portal (Pending Deliveries, OTP Verification & Earnings Chart) */}
       {currentPortal === "delivery" && (
-        <DeliveryPortalView onBackToPortals={() => setCurrentPortal("landing")} />
+        <DeliveryPortalView onBackToPortals={handleBackToPortals} />
       )}
 
       {/* Slide-over Cart Drawer for Customer Checkout */}
@@ -121,6 +153,7 @@ export default function Home() {
             setIsCartOpen(false);
           }}
           onOpenUploadRx={() => setIsRxModalOpen(true)}
+          onOpenAuth={() => setShowAuthModal(true)}
         />
       )}
 
@@ -132,6 +165,14 @@ export default function Home() {
           onUploadSuccess={() => {
             setIsRxModalOpen(false);
           }}
+        />
+      )}
+
+      {/* Authentication & Role Modal */}
+      {showAuthModal && (
+        <AuthModal
+          isOpen={showAuthModal}
+          onClose={() => setShowAuthModal(false)}
         />
       )}
     </div>

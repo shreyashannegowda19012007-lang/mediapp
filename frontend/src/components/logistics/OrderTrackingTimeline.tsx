@@ -139,6 +139,7 @@ export function OrderTrackingTimeline() {
 
   useEffect(() => {
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       reloadOrders();
     }, 15000);
     return () => clearInterval(interval);

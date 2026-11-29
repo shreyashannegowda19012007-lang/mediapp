@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Sparkles, ArrowRight, ShieldCheck, Check, X, AlertCircle } from "lucide-react";
 import { GenericAlternative } from "@/lib/api";
@@ -12,13 +12,12 @@ interface GenericPriceMatchModalProps {
   data: GenericAlternative | null;
 }
 
-export function GenericPriceMatchModal({ isOpen, onClose, data }: GenericPriceMatchModalProps) {
-  const [mounted, setMounted] = useState(false);
-  const { cart, addItem, removeItem } = useCartStore();
+const emptySubscribe = () => () => {};
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+export function GenericPriceMatchModal({ isOpen, onClose, data }: GenericPriceMatchModalProps) {
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const { cart, addItem, removeItem } = useCartStore();
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -61,7 +60,6 @@ export function GenericPriceMatchModal({ isOpen, onClose, data }: GenericPriceMa
       : null);
 
   const hasSavings = Boolean(cheaperAlternative);
-  const [actionError, setActionError] = useState<string | null>(null);
 
   const handleSelectGeneric = async () => {
     if (cheaperAlternative) {
