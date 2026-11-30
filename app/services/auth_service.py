@@ -553,6 +553,7 @@ def get_user_from_request():
         user = query_db("SELECT id, role, email, full_name, is_active FROM users WHERE id = ?", (user_id,), one=True)
         if user and user["is_active"]:
             if "user_id" not in session:
+                session.permanent = True
                 session["user_id"] = user["id"]
                 session["role"] = user["role"]
                 session["email"] = user["email"]

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { api, UserSession } from "@/lib/api";
+import { useCartStore } from "./useCartStore";
 
 export type RoleType = "customer" | "pharmacy" | "delivery" | "admin";
 
@@ -30,9 +31,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({ isLoading: true, isSessionRestoring: true, error: null });
       const res = await api.auth.getSession();
       if (res.authenticated && res.user) {
-        set({ user: res.user, activeRole: res.user.role });
+        set({ user: res.user, activeRole: res.user.active_role || res.user.role });
       } else {
         set({ user: null });
+        if (typeof window !== "undefined") {
+          localStorage.removeItem("mediapp_token");
+        }
       }
     } catch {
       // Keep state as is on transient network interruption
@@ -73,6 +77,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           localStorage.setItem("mediapp_token", res.token);
         }
         set({ user: res.user, activeRole: res.user.role });
+        try {
+          await useCartStore.getState().fetchCart();
+        } catch {
+          // Ignore
+        }
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Login failed";
@@ -93,8 +102,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         localStorage.removeItem("mediapp_token");
         sessionStorage.removeItem("mediapp_token");
         localStorage.removeItem("mediapp_active_portal");
+        localStorage.removeItem("mediapp_cart_backup");
       }
       set({ user: null, activeRole: "customer" });
+      try {
+        await useCartStore.getState().clearCart();
+      } catch {
+        // Ignore
+      }
     }
   },
 }));

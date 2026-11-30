@@ -4,6 +4,7 @@ Operates as the single authoritative order gateway shared across Customer,
 Pharmacy, Delivery, and Admin portals.
 """
 import json
+import secrets
 from flask import Blueprint, request, jsonify, session
 from app.services.auth_service import login_required, roles_required
 from app.services.order_service import OrderService
@@ -255,3 +256,32 @@ def cancel_order(order_id: str):
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         return jsonify({"error": f"Cancellation failed: {str(e)}"}), 500
+
+@order_bp.route("/<string:order_id>/resend-otp", methods=["POST"])
+@login_required
+def resend_otp(order_id: str):
+    """Generates a new secure delivery OTP, immediately invalidating any prior code."""
+    user_id = session["user_id"]
+    role = session["role"]
+
+    order = query_db("SELECT id, customer_id, order_status FROM orders WHERE id = ?", (order_id,), one=True)
+    if not order:
+        return jsonify({"error": f"Order '{order_id}' not found."}), 404
+
+    if role != "admin" and (role != "customer" or order["customer_id"] != user_id):
+        return jsonify({"error": "Access denied. You do not own this order."}), 403
+
+    if order["order_status"] in ("DELIVERED", "CANCELLED"):
+        return jsonify({"error": f"Cannot refresh OTP for an order in terminal state '{order['order_status']}'."}), 400
+
+    new_otp = f"{secrets.randbelow(900000) + 100000}"
+    conn = get_db()
+    with conn:
+        conn.execute("UPDATE orders SET delivery_otp = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (new_otp, order_id))
+
+    return jsonify({
+        "status": "success",
+        "message": "New secure delivery OTP generated.",
+        "order_id": order_id,
+        "delivery_otp": new_otp if (role == "customer" and order["customer_id"] == user_id) or role == "admin" else None
+    })

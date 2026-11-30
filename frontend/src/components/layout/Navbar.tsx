@@ -67,7 +67,7 @@ const ROLE_BADGE_STYLES: Record<RoleType, { bg: string; text: string; border: st
 };
 
 export function Navbar({ onOpenUploadRx, onNavigateTab, activeTab = "catalogue" }: NavbarProps) {
-  const { user, activeRole, switchRole, logout, isLoading } = useAuthStore();
+  const { user, activeRole, switchRole, logout, isLoading, isSessionRestoring } = useAuthStore();
   const { cart, setIsOpen } = useCartStore();
   const [showRoleLimitsModal, setShowRoleLimitsModal] = useState(false);
   const [showAITriageModal, setShowAITriageModal] = useState(false);
@@ -343,6 +343,11 @@ export function Navbar({ onOpenUploadRx, onNavigateTab, activeTab = "catalogue" 
                     </div>
                   </div>
                 )}
+              </div>
+            ) : isSessionRestoring ? (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 text-slate-400 text-xs font-semibold">
+                <div className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" />
+                <span className="hidden sm:inline">Restoring session...</span>
               </div>
             ) : (
               /* Sign In CTA */

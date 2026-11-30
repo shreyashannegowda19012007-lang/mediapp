@@ -79,9 +79,10 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   const isAuthenticated = Boolean(user && user.email);
 
   useEffect(() => {
-    fetchSession();
-    fetchCart();
-  }, [fetchSession, fetchCart]);
+    if (!cart) {
+      fetchCart();
+    }
+  }, [cart, fetchCart]);
 
   // Handle Search & Category Filtering
   useEffect(() => {

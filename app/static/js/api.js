@@ -14,6 +14,13 @@ const API = {
       defaultHeaders["Content-Type"] = "application/json";
     }
 
+    if (typeof window !== "undefined") {
+      const token = localStorage.getItem("mediapp_token");
+      if (token) {
+        defaultHeaders["Authorization"] = "Bearer " + token;
+      }
+    }
+
     const config = {
       ...options,
       headers: {

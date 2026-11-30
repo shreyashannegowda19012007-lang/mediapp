@@ -225,7 +225,7 @@ def google_auth_url():
             parsed = urllib.parse.urlparse(frontend_origin)
             origin = f"{parsed.scheme}://{parsed.netloc}"
         else:
-            origin = "http://localhost:3000"
+            origin = request.host_url.rstrip("/")
             
         url, state = AuthService.get_google_auth_url(redirect_origin=origin, target_role=role)
         return jsonify({"status": "success", "url": url, "state": state})
@@ -239,11 +239,11 @@ def google_callback():
     error = request.args.get("error")
     
     # Extract origin safely from state if possible
-    frontend_origin = "http://localhost:3000"
+    frontend_origin = request.host_url.rstrip("/")
     if state:
         try:
             state_data = AuthService.verify_google_state(state)
-            frontend_origin = state_data.get("origin", "http://localhost:3000")
+            frontend_origin = state_data.get("origin") or frontend_origin
         except Exception:
             pass
 
@@ -267,11 +267,11 @@ def google_callback():
 def google_demo_callback():
     """Simulates immediate Google OAuth sign-in flow for demo mode."""
     state = request.args.get("state")
-    frontend_origin = "http://localhost:3000"
+    frontend_origin = request.host_url.rstrip("/")
     if state:
         try:
             state_data = AuthService.verify_google_state(state)
-            frontend_origin = state_data.get("origin", "http://localhost:3000")
+            frontend_origin = state_data.get("origin") or frontend_origin
         except Exception:
             pass
 

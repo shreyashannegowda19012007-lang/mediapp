@@ -21,7 +21,7 @@ export default function Home() {
   const [isRxModalOpen, setIsRxModalOpen] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const { user, fetchSession, switchRole } = useAuthStore();
+  const { user, isSessionRestoring, fetchSession, switchRole } = useAuthStore();
   const { fetchCart, setIsOpen: setIsCartOpen } = useCartStore();
 
   useEffect(() => {
@@ -68,8 +68,10 @@ export default function Home() {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // Restore authenticated session and persistent cart concurrently
-    fetchSession().finally(() => {
+    // Restore authenticated session first, then restore & sync persistent cart
+    fetchSession().then(() => {
+      fetchCart();
+    }).catch(() => {
       fetchCart();
     });
   }, [fetchSession, fetchCart]);
@@ -131,7 +133,12 @@ export default function Home() {
 
       {/* 4. Admin Portal (Live Feed, Stats, Partner Pharmacies List & Management) - Auth Protected */}
       {currentPortal === "admin" && (
-        isAdminAuthorized ? (
+        isSessionRestoring ? (
+          <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 text-slate-400">
+            <div className="w-6 h-6 border-2 border-sky-400 border-t-transparent rounded-full animate-spin" />
+            <span className="text-xs font-medium">Validating administrator session...</span>
+          </div>
+        ) : isAdminAuthorized ? (
           <AdminPortalView onBackToPortals={handleBackToPortals} />
         ) : (
           <AccessRestricted

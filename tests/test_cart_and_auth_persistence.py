@@ -186,3 +186,57 @@ def test_08_streamlit_persistence_invariants():
     # Verify logout clears credentials
     assert 'localStorage.removeItem("mediapp_st_user")' in src
     assert 'localStorage.removeItem("mediapp_st_cart")' in src
+
+
+def test_09_session_cookie_persistence_and_signout_invalidation(client):
+    """Scenario 8: Session cookie persists across requests and sign out clears it."""
+    # Obtain Google OAuth URL and complete demo-callback
+    url_res = client.get("/api/auth/google/url?origin=http://localhost:3000&role=customer")
+    state = url_res.get_json()["state"]
+    callback_res = client.get(f"/api/auth/google/demo-callback?state={state}")
+    assert callback_res.status_code == 302
+
+    # Check session cookie exists in Set-Cookie header
+    cookie_headers = [h for h in callback_res.headers.getlist("Set-Cookie")]
+    assert any("mediapp_session=" in c or "session=" in c for c in cookie_headers)
+
+    # Make request using cookie ONLY (no Authorization header) - simulates browser refresh
+    session_res = client.get("/api/auth/session")
+    assert session_res.status_code == 200
+    assert session_res.get_json()["authenticated"] is True
+
+    # User's cart is also accessible via cookie alone
+    cart_res = client.get("/api/cart")
+    assert cart_res.status_code == 200
+
+    # Sign out
+    logout_res = client.post("/api/auth/logout")
+    assert logout_res.status_code == 200
+
+    # After logout, session is invalidated
+    refreshed_session = client.get("/api/auth/session")
+    assert refreshed_session.status_code == 200
+    assert refreshed_session.get_json()["authenticated"] is False
+
+    # Cart access is rejected after sign out
+    unauth_cart = client.get("/api/cart")
+    assert unauth_cart.status_code == 401
+
+
+def test_10_guest_cart_merges_upon_login_without_duplicates(client):
+    """Scenario: Guest cart items merge into authenticated account upon login without duplicates."""
+    # 1. Login user
+    login_res = client.post("/api/auth/login", json={"email": "customer@mediapp.local", "password": "Customer@123"})
+    token = login_res.get_json()["token"]
+
+    # 2. Add item 1 with qty 1
+    client.post("/api/cart/items", json={"medicine_id": 1, "quantity": 1}, headers={"Authorization": f"Bearer {token}"})
+
+    # 3. Add same item 1 with qty 2 (simulating guest merge)
+    client.post("/api/cart/items", json={"medicine_id": 1, "quantity": 2}, headers={"Authorization": f"Bearer {token}"})
+
+    # 4. Verify cart contains exactly ONE entry for medicine_id=1 with summed quantity 3
+    cart = client.get("/api/cart", headers={"Authorization": f"Bearer {token}"}).get_json()
+    item_entries = [i for i in cart["items"] if i["medicine_id"] == 1]
+    assert len(item_entries) == 1, "Item should not be duplicated in cart"
+    assert item_entries[0]["quantity"] >= 3

@@ -158,6 +158,7 @@ export interface UserSession {
   email: string;
   full_name: string;
   role: "customer" | "pharmacy" | "delivery" | "admin";
+  active_role?: "customer" | "pharmacy" | "delivery" | "admin";
   phone?: string;
   authorized_roles?: string[];
 }

@@ -5,11 +5,17 @@ and live delivery workflow transitions (Claim -> Picked Up -> In Transit -> Deli
 """
 from flask import Blueprint, request, jsonify, session
 from datetime import datetime, timezone
+import time
 from app.services.auth_service import login_required, roles_required
 from app.services.order_service import OrderService
 from app.database import query_db, get_db, transaction
 
 delivery_bp = Blueprint("delivery", __name__, url_prefix="/api/delivery")
+
+# Rate limiting for OTP verification attempts: {order_id: [timestamp, timestamp, ...]}
+_OTP_ATTEMPT_LOG: dict[str, list[float]] = {}
+_MAX_OTP_ATTEMPTS = 5
+_OTP_WINDOW_SECONDS = 300  # 5 minutes
 
 def check_delivery_authorization():
     if session.get("role") == "admin":
@@ -316,6 +322,12 @@ def complete_delivery(order_id: str):
         if not otp or not str(otp).strip():
             return jsonify({"error": "Delivery OTP is required for patient verification."}), 400
 
+        # Rate-limit verification attempts per order
+        now_ts = time.time()
+        attempts = [t for t in _OTP_ATTEMPT_LOG.get(order_id, []) if now_ts - t < _OTP_WINDOW_SECONDS]
+        if len(attempts) >= _MAX_OTP_ATTEMPTS:
+            return jsonify({"error": "Too many failed OTP verification attempts. Please wait 5 minutes or request a new code."}), 429
+
         clean_otp = str(otp).strip()
         if not expected_otp:
             return jsonify({"error": "Previously consumed or expired OTP. No active verification code for this order."}), 400
@@ -337,6 +349,8 @@ def complete_delivery(order_id: str):
 
         import hmac
         if not hmac.compare_digest(clean_otp, expected_otp):
+            attempts.append(now_ts)
+            _OTP_ATTEMPT_LOG[order_id] = attempts
             return jsonify({"error": "Invalid delivery OTP. Handover cannot be completed without correct patient verification."}), 400
 
     proof = data.get("proof") or f"Patient OTP handoff verified: {otp or expected_otp}"
@@ -353,6 +367,7 @@ def complete_delivery(order_id: str):
             
             # Consume and invalidate OTP so it cannot be used again
             cur.execute("UPDATE orders SET delivery_otp = NULL WHERE id = ?", (order_id,))
+            _OTP_ATTEMPT_LOG.pop(order_id, None)
 
             OrderService.transition_order_status(
                 order_id=order_id,

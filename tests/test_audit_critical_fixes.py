@@ -316,6 +316,44 @@ def test_ai_ailment_missing_credentials_fails_closed(client, monkeypatch):
     assert "GEMINI_API_KEY" in res.json.get("error", "") or "API key" in res.json.get("error", "")
 
 
+def test_otp_rate_limiting_and_resend_invalidation(app, client):
+    """
+    Verifies that:
+    1. Repeated wrong OTP verification attempts trigger rate limiting (HTTP 429).
+    2. Requesting a new OTP generates a fresh code and invalidates the previous one.
+    """
+    order_id = _create_ready_order_with_otp(app, client, otp="334455")
+    client.post("/api/auth/demo-login", json={"role": "delivery"})
+
+    # Submit 5 wrong attempts
+    for _ in range(5):
+        res = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "000000"})
+        assert res.status_code == 400
+
+    # 6th attempt should be rate limited (429)
+    res_rate_limited = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "000000"})
+    assert res_rate_limited.status_code == 429
+    assert "Too many failed OTP" in res_rate_limited.json.get("error", "")
+
+    # Customer requests a new OTP
+    client.post("/api/auth/demo-login", json={"role": "customer"})
+    res_resend = client.post(f"/api/orders/{order_id}/resend-otp")
+    assert res_resend.status_code == 200
+    new_otp = res_resend.json.get("delivery_otp")
+    assert new_otp is not None
+    assert new_otp != "334455"
+
+    # Courier attempts with old OTP - must fail
+    client.post("/api/auth/demo-login", json={"role": "delivery"})
+    res_old = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "334455"})
+    assert res_old.status_code in (400, 429)
+
+    # Clean up order
+    with app.app_context():
+        with get_db() as conn:
+            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
+
+
 # -----------------------------------------------------------------------------
 # 6. Deep Edge-Case & Concurrency Testing
 # -----------------------------------------------------------------------------

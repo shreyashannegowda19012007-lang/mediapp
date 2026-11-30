@@ -33,6 +33,10 @@ const App = {
       Components.toast(`Authentication Notice: ${err}`, "error", 6000);
       window.history.replaceState({}, document.title, window.location.pathname);
     } else if (urlParams.has("login_success")) {
+      const token = urlParams.get("token");
+      if (token) {
+        localStorage.setItem("mediapp_token", token);
+      }
       const user = State.get("user");
       const roleParam = urlParams.get("role");
       const provider = urlParams.get("provider");
@@ -487,6 +491,7 @@ const App = {
       document.getElementById("btn-header-logout")?.addEventListener("click", async () => {
         try {
           await API.auth.logout();
+          localStorage.removeItem("mediapp_token");
           State.set("user", null);
           State.set("activeRole", "customer");
           Components.toast("Signed out successfully.", "info");

@@ -60,10 +60,31 @@ def create_app(config_class=None) -> Flask:
     app.register_blueprint(ai_bp)
     app.register_blueprint(health_bp)
 
-    # 5. Global API Error Handlers and CORS
+    # 5. Apply ProxyFix for reverse proxies (Render, Railway, Streamlit Cloud, Nginx, Next.js rewrites)
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+    # 6. Global API Error Handlers and CORS
+    @app.before_request
+    def handle_options_preflight():
+        if request.method == "OPTIONS":
+            origin = request.headers.get("Origin") or "http://localhost:3000"
+            res = app.make_default_options_response()
+            res.headers["Access-Control-Allow-Origin"] = origin
+            res.headers["Access-Control-Allow-Credentials"] = "true"
+            res.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept"
+            res.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            return res
+
     @app.after_request
     def add_cors_headers(response):
         origin = request.headers.get("Origin")
+        if not origin and request.headers.get("Referer"):
+            import urllib.parse
+            ref = request.headers.get("Referer", "")
+            if ref.startswith("http"):
+                parsed = urllib.parse.urlparse(ref)
+                origin = f"{parsed.scheme}://{parsed.netloc}"
         if origin:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
