@@ -208,9 +208,6 @@ def _detect_streamlit_redirect_uri() -> str:
 
 GOOGLE_CLIENT_ID = _get_oauth_setting("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = _get_oauth_setting("GOOGLE_CLIENT_SECRET")
-# Normalize font ambiguity in Google Client Secret (capital I vs lowercase l)
-if GOOGLE_CLIENT_SECRET and "Joxltnbws" in GOOGLE_CLIENT_SECRET:
-    GOOGLE_CLIENT_SECRET = GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
 GOOGLE_REDIRECT_URI = _detect_streamlit_redirect_uri()
 GOOGLE_OAUTH_CONFIGURED = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
 

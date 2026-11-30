@@ -60,7 +60,13 @@ export default function Home() {
     queueMicrotask(() => {
       setCurrentPortal(initialPortal);
       if (authError) {
-        setAuthNotice(authError);
+        if (authError === "access_denied") {
+          setAuthNotice("Google access denied: Ensure your Google account is added as a Test User on the Google Cloud Console OAuth consent screen.");
+        } else if (authError === "missing_oauth_params") {
+          setAuthNotice("Google authentication cancelled or missing authorization code.");
+        } else {
+          setAuthNotice(authError);
+        }
       }
     });
 

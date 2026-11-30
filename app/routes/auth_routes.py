@@ -227,7 +227,12 @@ def google_auth_url():
         else:
             origin = request.host_url.rstrip("/")
             
-        url, state = AuthService.get_google_auth_url(redirect_origin=origin, target_role=role)
+        custom_redirect_uri = request.args.get("redirect_uri")
+        url, state = AuthService.get_google_auth_url(
+            redirect_origin=origin,
+            target_role=role,
+            redirect_uri=custom_redirect_uri
+        )
         return jsonify({"status": "success", "url": url, "state": state})
     except Exception as e:
         return jsonify({"error": str(e)}), 400
@@ -256,6 +261,10 @@ def google_callback():
         user, origin, role = AuthService.exchange_google_code(code, state)
         set_user_session(user)
         session["role"] = role
+        if role == "pharmacy":
+            staff = query_db("SELECT pharmacy_id FROM pharmacy_staff WHERE user_id = ?", (user["id"],), one=True)
+            if staff:
+                session["pharmacy_id"] = staff["pharmacy_id"]
         token = AuthService.create_auth_token(user["id"])
         return redirect(f"{origin}/?login_success=1&role={role}&provider=google&token={token}")
     except Exception as e:

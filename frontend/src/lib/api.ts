@@ -161,6 +161,7 @@ export interface UserSession {
   active_role?: "customer" | "pharmacy" | "delivery" | "admin";
   phone?: string;
   authorized_roles?: string[];
+  profile_image?: string;
 }
 
 async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {

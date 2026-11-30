@@ -242,19 +242,21 @@ class AuthService:
         return dict(user)
 
     @classmethod
-    def generate_google_state(cls, origin: str = "http://localhost:3000", role: str = "customer") -> str:
+    def generate_google_state(cls, origin: str = "http://localhost:3000", role: str = "customer", redirect_uri: str = None) -> str:
         """
         Generates a tamper-proof, cryptographically signed OAuth state token.
-        Encodes nonce, timestamp, redirect origin, and target persona role statelessly.
+        Encodes nonce, timestamp, redirect origin, target persona role, and authorized redirect URI statelessly.
         Immune to cross-domain cookie isolation between localhost and 127.0.0.1.
         """
         clean_origin = (origin or "http://localhost:3000").rstrip("/")
         clean_role = (role or "customer").lower().strip()
+        clean_redirect = (redirect_uri or Config.GOOGLE_REDIRECT_URI).strip()
         payload = {
             "n": secrets.token_urlsafe(12),
             "ts": int(time.time()),
             "o": clean_origin,
-            "r": clean_role
+            "r": clean_role,
+            "ru": clean_redirect
         }
         payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("utf-8").rstrip("=")
@@ -298,13 +300,15 @@ class AuthService:
         return {
             "origin": payload.get("o", "http://localhost:3000"),
             "role": payload.get("r", "customer"),
-            "nonce": payload.get("n", "")
+            "nonce": payload.get("n", ""),
+            "redirect_uri": payload.get("ru", Config.GOOGLE_REDIRECT_URI)
         }
 
     @classmethod
-    def get_google_auth_url(cls, redirect_origin: str = "http://localhost:3000", target_role: str = "customer") -> tuple[str, str]:
+    def get_google_auth_url(cls, redirect_origin: str = "http://localhost:3000", target_role: str = "customer", redirect_uri: str = None) -> tuple[str, str]:
         """Generates Google OAuth 2.0 authorization URL with anti-CSRF state token and nonce."""
-        state = cls.generate_google_state(origin=redirect_origin, role=target_role)
+        target_redirect_uri = (redirect_uri or Config.GOOGLE_REDIRECT_URI).strip()
+        state = cls.generate_google_state(origin=redirect_origin, role=target_role, redirect_uri=target_redirect_uri)
         session["oauth_state"] = state
 
         if not (Config.GOOGLE_CLIENT_ID and Config.GOOGLE_CLIENT_SECRET):
@@ -317,7 +321,7 @@ class AuthService:
         
         params = {
             "client_id": Config.GOOGLE_CLIENT_ID,
-            "redirect_uri": Config.GOOGLE_REDIRECT_URI,
+            "redirect_uri": target_redirect_uri,
             "response_type": "code",
             "scope": "openid email profile",
             "state": state,
@@ -395,40 +399,61 @@ class AuthService:
         state_data = cls.verify_google_state(state)
         origin = state_data["origin"]
         target_role = state_data["role"]
+        redirect_uri = state_data.get("redirect_uri") or Config.GOOGLE_REDIRECT_URI
 
         token_url = "https://oauth2.googleapis.com/token"
         data = {
             "code": code,
             "client_id": Config.GOOGLE_CLIENT_ID,
             "client_secret": Config.GOOGLE_CLIENT_SECRET,
-            "redirect_uri": Config.GOOGLE_REDIRECT_URI,
+            "redirect_uri": redirect_uri,
             "grant_type": "authorization_code"
         }
-        token_res = requests.post(token_url, data=data, timeout=10.0)
-        # Resilient font ambiguity retry: if invalid_client, swap lowercase l / uppercase I
-        if token_res.status_code != 200 and "invalid_client" in token_res.text:
-            alt_secret = (
-                Config.GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
-                if "Joxltnbws" in Config.GOOGLE_CLIENT_SECRET
-                else Config.GOOGLE_CLIENT_SECRET.replace("JoxItnbws", "Joxltnbws")
-            )
-            if alt_secret != Config.GOOGLE_CLIENT_SECRET:
-                data["client_secret"] = alt_secret
-                token_res = requests.post(token_url, data=data, timeout=10.0)
+        try:
+            token_res = requests.post(token_url, data=data, timeout=10.0)
+            # Resilient font ambiguity retry: if invalid_client, swap lowercase l / uppercase I
+            if token_res.status_code != 200 and "invalid_client" in token_res.text:
+                alt_secret = (
+                    Config.GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
+                    if "Joxltnbws" in Config.GOOGLE_CLIENT_SECRET
+                    else Config.GOOGLE_CLIENT_SECRET.replace("JoxItnbws", "Joxltnbws")
+                )
+                if alt_secret != Config.GOOGLE_CLIENT_SECRET:
+                    retry_data = dict(data, client_secret=alt_secret)
+                    token_res = requests.post(token_url, data=retry_data, timeout=10.0)
+        except requests.RequestException as exc:
+            raise ValueError(f"Unable to reach Google OAuth servers: {str(exc)}")
 
         if token_res.status_code != 200:
-            err_msg = token_res.text.replace("\n", " ").replace("\r", " ").strip()
+            try:
+                err_json = token_res.json()
+                err_code = err_json.get("error", "")
+                err_desc = err_json.get("error_description", "")
+                if err_code == "redirect_uri_mismatch":
+                    err_msg = f"OAuth redirect URI mismatch: Ensure '{data.get('redirect_uri')}' is registered in Google Cloud Console."
+                elif err_code == "invalid_client":
+                    err_msg = "Google OAuth client verification failed: Invalid Client Secret or Client ID."
+                elif err_code == "invalid_grant":
+                    err_msg = "Google authorization code has expired or was already used. Please try signing in again."
+                else:
+                    err_msg = f"{err_code}: {err_desc}" if err_desc else (err_code or "OAuth token exchange error")
+            except Exception:
+                err_msg = token_res.text.replace("\n", " ").replace("\r", " ").strip()[:200]
             raise ValueError(f"Google token exchange failed: {err_msg}")
             
         tokens = token_res.json()
         access_token = tokens.get("access_token")
         
         # Fetch user profile
-        userinfo_res = requests.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-            timeout=10.0
-        )
+        try:
+            userinfo_res = requests.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=10.0
+            )
+        except requests.RequestException as exc:
+            raise ValueError(f"Unable to fetch Google user profile: {str(exc)}")
+            
         if userinfo_res.status_code != 200:
             raise ValueError("Failed to fetch Google user profile.")
             
@@ -478,6 +503,8 @@ class AuthService:
             return user, origin, user_role
         else:
             role_to_set = target_role if target_role in ["customer", "pharmacy", "delivery", "admin"] else "customer"
+            if role_to_set == "admin" and not (Config.is_demo() or "admin" in email):
+                role_to_set = "customer"
             cur.execute("""
                 INSERT INTO users (email, full_name, role, google_id, profile_image, is_active)
                 VALUES (?, ?, ?, ?, ?, 1)
