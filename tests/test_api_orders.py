@@ -58,12 +58,12 @@ def test_order_isolation_prevents_idor(client, auth_client):
     assert idor_res.status_code == 403
 
 
-def test_customer_cross_order_cancellation_prevented_idor(app):
+def test_customer_cross_order_cancellation_prevented_idor(app, google_login):
     """BOLA/IDOR: Customer 2 must not be able to cancel Customer 1's order."""
     cust1 = app.test_client()
     cust2 = app.test_client()
 
-    cust1.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(cust1)
     cust2.post("/api/auth/register", json={
         "email": "attacker.customer@example.com",
         "password": "Password123!",
@@ -86,10 +86,10 @@ def test_customer_cross_order_cancellation_prevented_idor(app):
     assert "Access denied. You do not own this order." in cancel_attempt.json["error"]
 
 
-def test_customer_cannot_arbitrarily_transition_order(app):
+def test_customer_cannot_arbitrarily_transition_order(app, google_login):
     """Customer cannot invoke status transition endpoint directly to mark order DELIVERED."""
     cust = app.test_client()
-    cust.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(cust)
 
     cust.post("/api/cart/items", json={"medicine_id": 1, "quantity": 1, "pharmacy_id": 1})
     res = cust.post("/api/orders", json={
@@ -100,13 +100,17 @@ def test_customer_cannot_arbitrarily_transition_order(app):
     # Customer attempts to jump state to DELIVERED
     jump_res = cust.post(f"/api/orders/{order_id}/transition", json={"target_status": "DELIVERED"})
     assert jump_res.status_code in (400, 403)
-    assert "Invalid transition" in jump_res.json["error"] or "not authorized" in jump_res.json["error"].lower()
+    assert (
+        "Invalid transition" in jump_res.json["error"]
+        or "not authorized" in jump_res.json["error"].lower()
+        or "otp" in jump_res.json["error"].lower()
+    )
 
 
-def test_pharmacy_cannot_accept_order_of_different_store(app):
+def test_pharmacy_cannot_accept_order_of_different_store(app, google_login):
     """Pharmacy isolation: Pharmacist from Pharmacy 1 cannot accept order for Pharmacy 2."""
     cust = app.test_client()
-    cust.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(cust)
 
     # Order from Pharmacy 2
     cust.post("/api/cart/items", json={"medicine_id": 2, "quantity": 1, "pharmacy_id": 2, "clear_existing": True})
@@ -125,10 +129,10 @@ def test_pharmacy_cannot_accept_order_of_different_store(app):
     assert "Order belongs to another pharmacy" in accept_res.json["error"]
 
 
-def test_payment_rejected_on_cancelled_order(app):
+def test_payment_rejected_on_cancelled_order(app, google_login):
     """Payments cannot be initiated or completed on a CANCELLED order."""
     cust = app.test_client()
-    cust.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(cust)
 
     cust.post("/api/cart/items", json={"medicine_id": 1, "quantity": 1, "pharmacy_id": 1, "clear_existing": True})
     res = cust.post("/api/orders", json={
@@ -151,14 +155,14 @@ def test_payment_rejected_on_cancelled_order(app):
     assert "cancelled order" in pay_verify.json["error"].lower()
 
 
-def test_delivery_claim_concurrency(app):
+def test_delivery_claim_concurrency(app, google_login):
     """Only one delivery courier can claim an order; the second claim must be rejected."""
     cust = app.test_client()
     pharm = app.test_client()
     rider1 = app.test_client()
     rider2 = app.test_client()
 
-    cust.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(cust)
     pharm.post("/api/auth/demo-login", json={"role": "pharmacy"})
     rider1.post("/api/auth/demo-login", json={"role": "delivery"})
     rider2.post("/api/auth/register", json={

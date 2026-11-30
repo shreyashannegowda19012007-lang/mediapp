@@ -131,6 +131,7 @@ def test_scenario_b_to_d_complete_cross_portal_order_lifecycle(client, auth_clie
 
     # Complete delivery
     complete_res = deliv.post(f"/api/delivery/orders/{order_id}/complete", json={
+        "otp": order["delivery_otp"],
         "proof": "Customer OTP verified 8821"
     })
     assert complete_res.status_code == 200

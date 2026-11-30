@@ -42,10 +42,28 @@ def client(app):
     return app.test_client()
 
 @pytest.fixture
-def auth_client(client):
+def google_login():
+    """Signs a test client in through the demo Google OAuth callback."""
+    def _google_login(client, role="customer"):
+        url_res = client.get("/api/auth/google/url", query_string={"role": role})
+        assert url_res.status_code == 200
+        callback_res = client.get(
+            "/api/auth/google/demo-callback",
+            query_string={"state": url_res.get_json()["state"]}
+        )
+        assert callback_res.status_code == 302
+        return client
+    return _google_login
+
+
+@pytest.fixture
+def auth_client(client, google_login):
     """Factory fixture returning an authenticated client for specified role."""
     def _auth(role="customer"):
-        res = client.post("/api/auth/demo-login", json={"role": role})
-        assert res.status_code == 200, f"Failed demo login for role {role}"
+        if role == "customer":
+            google_login(client, role)
+        else:
+            res = client.post("/api/auth/demo-login", json={"role": role})
+            assert res.status_code == 200, f"Failed demo login for role {role}"
         return client
     return _auth

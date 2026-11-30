@@ -9,11 +9,13 @@ Verifies all 5 core defects and additional findings:
 """
 import io
 import time
+from datetime import datetime, timezone
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 import pypdf
 from app.database import get_db
 from app.config import Config
+from app.services.auth_service import AuthService
 
 
 # -----------------------------------------------------------------------------
@@ -42,11 +44,9 @@ def test_non_customer_order_creation_fails(client):
     assert "Forbidden" in res.json.get("error", "")
 
 
-def test_authenticated_customer_order_creation_works(client):
+def test_authenticated_customer_order_creation_works(client, google_login):
     """Authenticated customer order creation must succeed with HTTP 201."""
-    # Login as customer
-    login_res = client.post("/api/auth/demo-login", json={"role": "customer"})
-    assert login_res.status_code == 200
+    google_login(client)
 
     # Add item to cart
     cart_res = client.post("/api/cart/items", json={"medicine_id": 1, "quantity": 2, "pharmacy_id": 1})
@@ -64,13 +64,67 @@ def test_authenticated_customer_order_creation_works(client):
     assert order["total_amount"] > 0
 
 
+def test_non_google_customer_cannot_place_order(client):
+    """Password and demo sign-ins are insufficient to place customer orders."""
+    login_res = client.post("/api/auth/login", json={
+        "email": "customer@mediapp.local",
+        "password": "Customer@123"
+    })
+    assert login_res.status_code == 200
+    password_token = login_res.json["token"]
+    client.post("/api/auth/logout")
+    res = client.post("/api/orders", headers={"Authorization": f"Bearer {password_token}"}, json={
+        "delivery_address": "Flat 101, Test Road, Bengaluru, 560001",
+        "items": [{"medicine_id": 1, "quantity": 1}]
+    })
+    assert res.status_code == 403
+    assert "Google sign-in is required" in res.json.get("error", "")
+
+    client.post("/api/auth/demo-login", json={"role": "customer"})
+    res = client.post("/api/orders", json={
+        "delivery_address": "Flat 101, Test Road, Bengaluru, 560001",
+        "items": [{"medicine_id": 1, "quantity": 1}]
+    })
+    assert res.status_code == 403
+    assert "Google sign-in is required" in res.json.get("error", "")
+
+
+def test_auth_token_binds_google_provider():
+    token = AuthService.create_auth_token(42, auth_provider="google")
+    assert AuthService.verify_auth_token_claims(token) == (42, "google")
+    assert AuthService.verify_auth_token_claims(token.replace("_google_", "_password_")) is None
+
+
+def test_google_bearer_token_allows_order(app):
+    client = app.test_client()
+    url_res = client.get("/api/auth/google/url", query_string={"role": "customer"})
+    callback_res = client.get(
+        "/api/auth/google/demo-callback",
+        query_string={"state": url_res.get_json()["state"]}
+    )
+    assert callback_res.status_code == 302
+    from urllib.parse import parse_qs, urlparse
+    token = parse_qs(urlparse(callback_res.headers["Location"]).query)["token"][0]
+
+    bearer_client = app.test_client()
+    res = bearer_client.post(
+        "/api/orders",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "delivery_address": "Flat 202, Clinical Lane, Bengaluru, 560034",
+            "items": [{"medicine_id": 1, "quantity": 1}]
+        }
+    )
+    assert res.status_code == 201
+
+
 # -----------------------------------------------------------------------------
 # 2. Mandatory Security Tests: OTP Verification (Delivery Handoff)
 # -----------------------------------------------------------------------------
 
-def _create_ready_order_with_otp(app, client, otp="554433", custom_time=None):
+def _create_ready_order_with_otp(app, client, google_login, otp="554433", custom_time=None):
     """Helper to create an order in IN_TRANSIT status with a known OTP."""
-    client.post("/api/auth/demo-login", json={"role": "customer"})
+    google_login(client)
     client.post("/api/cart/items", json={"medicine_id": 1, "quantity": 1, "pharmacy_id": 1})
     res = client.post("/api/orders", json={
         "delivery_address": "404 Courier Avenue, Bengaluru 560001"
@@ -81,7 +135,7 @@ def _create_ready_order_with_otp(app, client, otp="554433", custom_time=None):
     deliv_res = client.post("/api/auth/demo-login", json={"role": "delivery"})
     deliv_user_id = deliv_res.json["user"]["id"]
 
-    created_at = custom_time or time.strftime("%Y-%m-%d %H:%M:%S")
+    created_at = custom_time or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with app.app_context():
         with get_db() as conn:
             conn.execute(
@@ -98,9 +152,9 @@ def _create_ready_order_with_otp(app, client, otp="554433", custom_time=None):
     return order_id
 
 
-def test_incorrect_otp_fails(app, client):
+def test_incorrect_otp_fails(app, client, google_login):
     """Incorrect OTP must fail with HTTP 400."""
-    order_id = _create_ready_order_with_otp(app, client, otp="654321")
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="654321")
 
     # Delivery rider attempts verification with wrong OTP
     client.post("/api/auth/demo-login", json={"role": "delivery"})
@@ -114,11 +168,11 @@ def test_incorrect_otp_fails(app, client):
             conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
 
 
-def test_expired_otp_fails(app, client):
+def test_expired_otp_fails(app, client, google_login):
     """Expired OTP (> 24 hours old) must fail with HTTP 400."""
     # Set created_at to 48 hours ago
     expired_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 48 * 3600))
-    order_id = _create_ready_order_with_otp(app, client, otp="123456", custom_time=expired_time)
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="123456", custom_time=expired_time)
 
     client.post("/api/auth/demo-login", json={"role": "delivery"})
     res = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "123456"})
@@ -131,9 +185,9 @@ def test_expired_otp_fails(app, client):
             conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
 
 
-def test_valid_otp_succeeds_once_and_previously_consumed_otp_fails(app, client):
+def test_valid_otp_succeeds_once_and_previously_consumed_otp_fails(app, client, google_login):
     """Valid OTP must succeed exactly once; subsequent attempts must fail (single-use guarantee)."""
-    order_id = _create_ready_order_with_otp(app, client, otp="789012")
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="789012")
 
     # 1. Valid OTP succeeds
     client.post("/api/auth/demo-login", json={"role": "delivery"})
@@ -152,6 +206,41 @@ def test_valid_otp_succeeds_once_and_previously_consumed_otp_fails(app, client):
     res2 = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "789012"})
     assert res2.status_code == 400
     assert "previously consumed" in res2.json.get("error", "").lower()
+
+
+def test_complete_alias_requires_matching_otp(app, client, google_login):
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="321654")
+
+    missing = client.post(f"/api/delivery/orders/{order_id}/complete", json={})
+    assert missing.status_code == 400
+    assert "six-digit" in missing.json.get("error", "").lower()
+
+    wrong = client.post(f"/api/delivery/orders/{order_id}/complete", json={"otp": "000000"})
+    assert wrong.status_code == 400
+    assert "invalid delivery otp" in wrong.json.get("error", "").lower()
+
+    valid = client.post(f"/api/delivery/orders/{order_id}/complete", json={"otp": "321654"})
+    assert valid.status_code == 200
+
+
+def test_delivery_cannot_mark_order_delivered_without_otp(app, client, google_login):
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="246810")
+
+    res = client.post(
+        f"/api/orders/{order_id}/transition",
+        json={"target_status": "DELIVERED"}
+    )
+    assert res.status_code == 403
+    assert "otp" in res.json.get("error", "").lower()
+
+    with app.app_context():
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT order_status, delivery_otp FROM orders WHERE id = ?",
+                (order_id,)
+            ).fetchone()
+            assert row["order_status"] == "IN_TRANSIT"
+            assert row["delivery_otp"] == "246810"
 
 
 # -----------------------------------------------------------------------------
@@ -320,10 +409,10 @@ def test_ai_ailment_missing_credentials_fails_closed(client, monkeypatch):
 # 6. Deep Edge-Case & Concurrency Testing
 # -----------------------------------------------------------------------------
 
-def test_concurrent_otp_verification_single_winner(app, client):
+def test_concurrent_otp_verification_single_winner(app, client, google_login):
     """Stress-test concurrent OTP submissions: exactly 1 must succeed and others must fail."""
     import concurrent.futures
-    order_id = _create_ready_order_with_otp(app, client, otp="445566")
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="445566")
 
     # Login delivery agent
     login_res = client.post("/api/auth/demo-login", json={"role": "delivery"})
@@ -340,7 +429,7 @@ def test_concurrent_otp_verification_single_winner(app, client):
         results = [f.result() for f in futures]
 
     successes = [code for code in results if code == 200]
-    failures = [code for code in results if code == 400]
+    failures = [code for code in results if code in (400, 409)]
 
     assert len(successes) == 1, f"Expected exactly 1 success, got {len(successes)}: {results}"
     assert len(failures) == 4, f"Expected 4 rejections, got {len(failures)}: {results}"
@@ -361,9 +450,9 @@ def test_malformed_corrupt_prescription_image_handling(client):
         assert res.json.get("detected_medicines") == []
 
 
-def test_blank_and_whitespace_otp_rejected(app, client):
+def test_blank_and_whitespace_otp_rejected(app, client, google_login):
     """Blank and whitespace OTP submissions must be rejected with HTTP 400."""
-    order_id = _create_ready_order_with_otp(app, client, otp="112233")
+    order_id = _create_ready_order_with_otp(app, client, google_login, otp="112233")
     client.post("/api/auth/demo-login", json={"role": "delivery"})
 
     res_empty = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": ""})

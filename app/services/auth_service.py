@@ -30,20 +30,19 @@ class AuthService:
         return check_password_hash(hashed, password)
 
     @classmethod
-    def create_auth_token(cls, user_id: int) -> str:
+    def create_auth_token(cls, user_id: int, auth_provider: str = "password") -> str:
         """Generates an HMAC-SHA256 cryptographically signed authentication token."""
-        import hmac
-        import hashlib
+        if auth_provider not in {"google", "password", "demo"}:
+            raise ValueError("Unsupported authentication provider.")
+
         secret = Config.SECRET_KEY.encode("utf-8")
-        msg = f"mediapp_user_{user_id}".encode("utf-8")
+        msg = f"mediapp_user_{user_id}_{auth_provider}".encode("utf-8")
         sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:24]
-        return f"usr_{user_id}_{sig}"
+        return f"usr_{user_id}_{auth_provider}_{sig}"
 
     @classmethod
-    def verify_auth_token(cls, token: str) -> Optional[int]:
-        """Verifies HMAC signature and returns user_id if valid."""
-        import hmac
-        import hashlib
+    def verify_auth_token_claims(cls, token: str) -> tuple[int, str] | None:
+        """Verifies a token and returns its user ID and authentication provider."""
         if not token:
             return None
         token = str(token).strip()
@@ -51,20 +50,34 @@ class AuthService:
             token = token[7:].strip()
         if not token.startswith("usr_"):
             return None
+
         parts = token.split("_")
-        if len(parts) >= 3 and parts[1].isdigit():
+        if len(parts) == 4 and parts[1].isdigit() and parts[2] in {"google", "password", "demo"}:
             user_id = int(parts[1])
-            sig = parts[2]
+            auth_provider = parts[2]
+            sig = parts[3]
+            secret = Config.SECRET_KEY.encode("utf-8")
+            msg = f"mediapp_user_{user_id}_{auth_provider}".encode("utf-8")
+            expected_sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:24]
+            if hmac.compare_digest(sig, expected_sig):
+                return user_id, auth_provider
+        elif len(parts) == 3 and parts[1].isdigit():
+            user_id = int(parts[1])
             secret = Config.SECRET_KEY.encode("utf-8")
             msg = f"mediapp_user_{user_id}".encode("utf-8")
             expected_sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:24]
-            if hmac.compare_digest(sig, expected_sig):
-                return user_id
-        elif len(parts) == 2 and parts[1].isdigit():
-            # In demo mode, permit legacy format if user exists
-            if Config.is_demo():
-                return int(parts[1])
+            if hmac.compare_digest(parts[2], expected_sig):
+                return user_id, "legacy"
+        elif len(parts) == 2 and parts[1].isdigit() and Config.is_demo():
+            return int(parts[1]), "legacy"
+
         return None
+
+    @classmethod
+    def verify_auth_token(cls, token: str) -> Optional[int]:
+        """Verifies an HMAC signature and returns user_id if valid."""
+        claims = cls.verify_auth_token_claims(token)
+        return claims[0] if claims else None
 
     @classmethod
     def register_customer(
@@ -513,13 +526,14 @@ def hmac_compare_safe(val1: str, val2: str) -> bool:
     return hmac.compare_digest(str(val1), str(val2))
 
 
-def set_user_session(user: Mapping[str, Any]):
+def set_user_session(user: Mapping[str, Any], auth_provider: str = "password"):
     """Stores minimal authoritative user information in secure server session."""
     session.permanent = True
     session["user_id"] = user["id"]
     session["role"] = user["role"]
     session["email"] = user["email"]
     session["full_name"] = user["full_name"]
+    session["auth_provider"] = auth_provider
     
     # If pharmacy user, store associated pharmacy_id
     if user["role"] == "pharmacy":
@@ -538,6 +552,7 @@ def get_user_from_request():
     """Extracts authenticated user from Authorization Bearer token header, query token, or session."""
     user_id = None
     token = None
+    token_auth_provider = None
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
@@ -545,21 +560,22 @@ def get_user_from_request():
         token = request.args.get("token").strip()
 
     if token:
-        user_id = AuthService.verify_auth_token(token)
+        token_claims = AuthService.verify_auth_token_claims(token)
+        if token_claims:
+            user_id, token_auth_provider = token_claims
     elif "user_id" in session:
         user_id = session.get("user_id")
 
     if user_id:
         user = query_db("SELECT id, role, email, full_name, is_active FROM users WHERE id = ?", (user_id,), one=True)
         if user and user["is_active"]:
-            if "user_id" not in session:
-                session["user_id"] = user["id"]
-                session["role"] = user["role"]
-                session["email"] = user["email"]
-                session["full_name"] = user["full_name"]
-                if user["role"] == "pharmacy":
-                    staff_row = query_db("SELECT pharmacy_id FROM pharmacy_staff WHERE user_id = ?", (user["id"],), one=True)
-                    session["pharmacy_id"] = staff_row["pharmacy_id"] if staff_row else None
+            if token:
+                if session.get("user_id") != user["id"]:
+                    set_user_session(user, auth_provider=token_auth_provider or "legacy")
+                else:
+                    session["auth_provider"] = token_auth_provider or "legacy"
+            elif "user_id" not in session:
+                set_user_session(user, auth_provider="legacy")
             return user
     return None
 

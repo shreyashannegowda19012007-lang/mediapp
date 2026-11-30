@@ -39,6 +39,9 @@ def create_order():
     Validates delivery address, prescription requirements, inventory availability,
     and calculates authoritative order totals.
     """
+    if session.get("auth_provider") != "google":
+        return jsonify({"error": "Google sign-in is required to place an order."}), 403
+
     data = request.get_json() or {}
     user_id = session["user_id"]
     raw_addr = data.get("delivery_address")
@@ -209,6 +212,8 @@ def transition_status(order_id: str):
 
     if not target_status:
         return jsonify({"error": "target_status is required."}), 400
+    if target_status == "DELIVERED":
+        return jsonify({"error": "A valid delivery OTP is required to complete an order."}), 403
 
     try:
         updated_order = OrderService.transition_order_status(

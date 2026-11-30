@@ -224,13 +224,13 @@ def test_ai_clinical_assistant_triage(client):
     r_empty = client.post("/api/ai/consult", json={"query": ""})
     assert r_empty.status_code == 400
 
-def test_prescription_lifecycle_order_sync_and_rejection_restores_stock(app, client):
+def test_prescription_lifecycle_order_sync_and_rejection_restores_stock(app, client, google_login):
     """Verifies prescription verification auto-transitions orders and rejection restores stock."""
     import io
 
     with app.app_context():
         # 1. Customer uploads prescription
-        client.post("/api/auth/login", json={"email": "demo.customer@mediapp.local", "password": "Customer@MediApp2026!"})
+        google_login(client)
         pdf_bytes = b"%PDF-1.4 Clinical Prescription Rx Augmentin 625mg %%EOF"
         r_up = client.post("/api/prescriptions/upload", data={"file": (io.BytesIO(pdf_bytes), "test_rx.pdf")}, content_type="multipart/form-data")
         assert r_up.status_code == 201
@@ -267,7 +267,7 @@ def test_prescription_lifecycle_order_sync_and_rejection_restores_stock(app, cli
         assert r_accept.get_json()["order"]["order_status"] == "ACCEPTED"
 
         # 4. Now test REJECTION: Create another order with a new prescription
-        client.post("/api/auth/login", json={"email": "demo.customer@mediapp.local", "password": "Customer@MediApp2026!"})
+        google_login(client)
         r_up2 = client.post("/api/prescriptions/upload", data={"file": (io.BytesIO(pdf_bytes), "test_rx2.pdf")}, content_type="multipart/form-data")
         rx_id2 = r_up2.get_json()["prescription"]["id"]
 
@@ -293,7 +293,7 @@ def test_prescription_lifecycle_order_sync_and_rejection_restores_stock(app, cli
         assert stock_after_rej == stock_before_rej
 
         # 5. Customer attempts to reuse the rejected prescription rx_id2
-        client.post("/api/auth/login", json={"email": "demo.customer@mediapp.local", "password": "Customer@MediApp2026!"})
+        google_login(client)
         client.delete("/api/cart")
         client.post("/api/cart/items", json={"medicine_id": 7, "quantity": 1, "pharmacy_id": 1})
         r_reuse = client.post("/api/orders", json={
@@ -350,8 +350,8 @@ def test_delivery_driver_hoarding_prevention(app, client):
         # Setup 6 orders in READY_FOR_PICKUP
         for i in range(1, 7):
             cur.execute(f"""
-                INSERT INTO orders (id, customer_id, pharmacy_id, delivery_address_json, subtotal, tax, delivery_fee, discount, total_amount, currency, payment_status, order_status)
-                VALUES ('ORD-TEST-CAP-{i}', 1, 1, '{{"city":"Blr"}}', 100, 5, 30, 0, 135, 'INR', 'paid', 'READY_FOR_PICKUP')
+                INSERT INTO orders (id, customer_id, pharmacy_id, delivery_address_json, subtotal, tax, delivery_fee, discount, total_amount, currency, payment_status, order_status, delivery_otp)
+                VALUES ('ORD-TEST-CAP-{i}', 1, 1, '{{"city":"Blr"}}', 100, 5, 30, 0, 135, 'INR', 'paid', 'READY_FOR_PICKUP', '123456')
             """)
         conn.commit()
 
@@ -379,7 +379,10 @@ def test_delivery_driver_hoarding_prevention(app, client):
             first_id = claimed_ids[0]
             client.post(f"/api/delivery/orders/{first_id}/pickup")
             client.post(f"/api/delivery/orders/{first_id}/in-transit")
-            client.post(f"/api/delivery/orders/{first_id}/complete", json={"proof": "Delivered to door"})
+            client.post(f"/api/delivery/orders/{first_id}/complete", json={
+                "otp": "123456",
+                "proof": "Delivered to door"
+            })
 
             # Now claiming ORD-TEST-CAP-6 succeeds
             r_retry = client.post(f"/api/delivery/orders/ORD-TEST-CAP-6/claim")

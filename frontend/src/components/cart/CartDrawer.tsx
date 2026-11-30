@@ -79,6 +79,13 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
       return;
     }
 
+    if (user.auth_provider !== "google") {
+      setCheckoutError("Google sign-in is required to place an order. Please continue with Google.");
+      if (onOpenAuth) onOpenAuth();
+      setTimeout(() => setCheckoutError(null), 5000);
+      return;
+    }
+
     if (!isAddressValid) {
       setCheckoutError("Please provide a valid delivery address with at least 10 characters.");
       setTimeout(() => setCheckoutError(null), 4000);

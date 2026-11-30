@@ -4,7 +4,8 @@ Manages delivery personnel profile, available delivery pool, assignment claims,
 and live delivery workflow transitions (Claim -> Picked Up -> In Transit -> Delivered).
 """
 from flask import Blueprint, request, jsonify, session
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import hmac
 from app.services.auth_service import login_required, roles_required
 from app.services.order_service import OrderService
 from app.database import query_db, get_db, transaction
@@ -308,38 +309,30 @@ def complete_delivery(order_id: str):
     if current_status == "DELIVERED":
         return jsonify({"error": "Previously consumed OTP. Order has already been delivered."}), 400
 
-    is_verify_otp_endpoint = request.path.rstrip("/").endswith("/verify-otp")
     expected_otp = str(order["delivery_otp"] or "").strip()
+    if not expected_otp:
+        return jsonify({"error": "Previously consumed or expired OTP. No active verification code for this order."}), 400
+    if not isinstance(otp, str) or len(otp.strip()) != 6 or not otp.strip().isdigit():
+        return jsonify({"error": "A valid six-digit delivery OTP is required for patient verification."}), 400
 
-    # Enforce strict OTP verification for verify-otp endpoint or whenever otp is provided
-    if is_verify_otp_endpoint or otp is not None:
-        if not otp or not str(otp).strip():
-            return jsonify({"error": "Delivery OTP is required for patient verification."}), 400
+    clean_otp = otp.strip()
+    created_at = order["created_at"]
+    if not created_at:
+        return jsonify({"error": "Delivery OTP issue time is unavailable."}), 400
+    try:
+        created_at_dt = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return jsonify({"error": "Delivery OTP issue time is invalid."}), 400
+    if created_at_dt.tzinfo is None:
+        created_at_dt = created_at_dt.replace(tzinfo=timezone.utc)
+    otp_age = datetime.now(timezone.utc) - created_at_dt
+    if otp_age < timedelta(0) or otp_age > timedelta(hours=24):
+        return jsonify({"error": "Delivery OTP has expired. Please request a new verification code."}), 400
 
-        clean_otp = str(otp).strip()
-        if not expected_otp:
-            return jsonify({"error": "Previously consumed or expired OTP. No active verification code for this order."}), 400
+    if not hmac.compare_digest(clean_otp, expected_otp):
+        return jsonify({"error": "Invalid delivery OTP. Handover cannot be completed without correct patient verification."}), 400
 
-        # Check OTP expiration (valid for 24 hours from order creation)
-        if order.get("created_at"):
-            try:
-                from datetime import datetime, timezone, timedelta
-                created_raw = str(order["created_at"])
-                if "T" in created_raw:
-                    dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-                else:
-                    dt = datetime.strptime(created_raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-                now = datetime.now(timezone.utc)
-                if now - dt > timedelta(hours=24):
-                    return jsonify({"error": "Delivery OTP has expired. Please request a new verification code."}), 400
-            except Exception:
-                pass
-
-        import hmac
-        if not hmac.compare_digest(clean_otp, expected_otp):
-            return jsonify({"error": "Invalid delivery OTP. Handover cannot be completed without correct patient verification."}), 400
-
-    proof = data.get("proof") or f"Patient OTP handoff verified: {otp or expected_otp}"
+    proof = data.get("proof") or "Patient OTP handoff verified."
 
     try:
         conn = get_db()
@@ -352,7 +345,12 @@ def complete_delivery(order_id: str):
             """, (proof, order_id, user_id))
             
             # Consume and invalidate OTP so it cannot be used again
-            cur.execute("UPDATE orders SET delivery_otp = NULL WHERE id = ?", (order_id,))
+            cur.execute(
+                "UPDATE orders SET delivery_otp = NULL WHERE id = ? AND delivery_otp = ? AND order_status = ?",
+                (order_id, expected_otp, current_status)
+            )
+            if cur.rowcount != 1:
+                return jsonify({"error": "Delivery OTP has already been used or the order status changed."}), 409
 
             OrderService.transition_order_status(
                 order_id=order_id,

@@ -1982,8 +1982,8 @@ template_html = r"""<!DOCTYPE html>
     }
 
     function placeOrder() {
-      if (!USER || !USER.email) {
-        showToast("Sign-in required: Please sign in as a customer before placing an order.", false);
+      if (!USER || !USER.email || USER.provider !== "google") {
+        showToast("Google sign-in required: Please sign in as a customer before placing an order.", false);
         initiateGoogleAuth("customer");
         return;
       }
@@ -2699,7 +2699,7 @@ template_html = r"""<!DOCTYPE html>
               <div class="p-3 rounded-xl bg-slate-900/60 border border-slate-800">
                 <span class="text-slate-400 block text-[10px] uppercase font-bold mb-1">Patient Doorstep Drop</span>
                 <span class="font-semibold text-white">Status: ${escHtml(o.order_status)}</span>
-                <span class="text-slate-400 block text-[11px]">Demo OTP Reference: <span class="font-mono text-cyan-400">${escHtml(o.delivery_otp || '123456')}</span></span>
+                <span class="text-slate-400 block text-[11px]">Request the six-digit handoff code from the patient.</span>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2 pt-1">
@@ -2728,7 +2728,7 @@ template_html = r"""<!DOCTYPE html>
       const ord = ORDERS.find(o => o.id === orderId);
       const sub = document.getElementById("otp-modal-subtitle");
       if (sub && ord) {
-        sub.innerText = `Ask patient for OTP (reference: ${ord.delivery_otp || '123456'}) to complete handoff for #${ord.id}.`;
+        sub.innerText = `Enter the six-digit OTP provided by the patient to complete handoff for #${ord.id}.`;
       }
       document.getElementById("modal-otp").classList.remove("hidden");
       document.getElementById("input-delivery-otp").value = "";

@@ -46,7 +46,8 @@ def register():
                 "email": user["email"],
                 "full_name": user["full_name"],
                 "role": user["role"],
-                "phone": user["phone"]
+                "phone": user["phone"],
+                "auth_provider": "password"
             }
         }), 201
     except ValueError as e:
@@ -88,7 +89,8 @@ def login():
                 "role": user["role"],
                 "phone": user["phone"],
                 "pharmacy_id": session.get("pharmacy_id"),
-                "authorized_roles": AuthService.get_authorized_roles(user["id"])
+                "authorized_roles": AuthService.get_authorized_roles(user["id"]),
+                "auth_provider": "password"
             }
         })
     except PermissionError as pe:
@@ -144,7 +146,7 @@ def demo_login():
     
     try:
         user = AuthService.demo_login(role)
-        set_user_session(user)
+        set_user_session(user, auth_provider="demo")
         return jsonify({
             "status": "success",
             "message": f"Authenticated into demo {role} account.",
@@ -155,7 +157,8 @@ def demo_login():
                 "role": user["role"],
                 "phone": user["phone"],
                 "pharmacy_id": session.get("pharmacy_id"),
-                "authorized_roles": AuthService.get_authorized_roles(user["id"])
+                "authorized_roles": AuthService.get_authorized_roles(user["id"]),
+                "auth_provider": "demo"
             }
         })
     except Exception as e:
@@ -182,6 +185,7 @@ def get_current_user():
     user_data = dict(user)
     user_data["user_id"] = user["id"]
     user_data["active_role"] = session.get("role", user["role"])
+    user_data["auth_provider"] = session.get("auth_provider", "legacy")
     user_data["authorized_roles"] = AuthService.get_authorized_roles(user_id)
     user_data["pharmacy_id"] = session.get("pharmacy_id")
 
@@ -254,9 +258,9 @@ def google_callback():
         
     try:
         user, origin, role = AuthService.exchange_google_code(code, state)
-        set_user_session(user)
+        set_user_session(user, auth_provider="google")
         session["role"] = role
-        token = AuthService.create_auth_token(user["id"])
+        token = AuthService.create_auth_token(user["id"], auth_provider="google")
         return redirect(f"{origin}/?login_success=1&role={role}&provider=google&token={token}")
     except Exception as e:
         import urllib.parse
@@ -281,9 +285,9 @@ def google_demo_callback():
         return redirect(f"{frontend_origin}/?auth_error=missing_oauth_params")
     try:
         user, origin, role = AuthService.demo_google_login(state)
-        set_user_session(user)
+        set_user_session(user, auth_provider="google")
         session["role"] = role
-        token = AuthService.create_auth_token(user["id"])
+        token = AuthService.create_auth_token(user["id"], auth_provider="google")
         return redirect(f"{origin}/?login_success=1&role={role}&provider=google&token={token}")
     except Exception as e:
         import urllib.parse
