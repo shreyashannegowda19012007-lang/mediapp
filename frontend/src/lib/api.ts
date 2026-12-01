@@ -93,9 +93,10 @@ export interface CartItem {
   prescription_required: number;
   mrp: number;
   unit_price: number;
-  line_total: number;
+  line_total?: number;
   is_available: number;
   stock_quantity: number;
+  requires_pharmacist_review?: boolean;
 }
 
 export interface CartData {
@@ -166,6 +167,16 @@ export interface StructuredPrescriptionItem {
   confidence: number;
   verification_status: "verified_match" | "uncertain_requires_verification";
   uncertain_fields: string[];
+  salt_alternative?: {
+    id: number;
+    name: string;
+    generic_name: string;
+    dosage_form: string;
+    strength: string;
+    mrp: number;
+    unit_price: number;
+    stock_quantity: number;
+  } | null;
 }
 
 export interface Prescription {

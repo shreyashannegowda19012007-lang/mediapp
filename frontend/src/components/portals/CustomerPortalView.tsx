@@ -47,6 +47,14 @@ interface TriageOutput {
     stock_quantity?: number;
     in_stock?: boolean;
   }>;
+  recommended_skus?: Array<{
+    id: number;
+    name: string;
+    strength: string;
+    dosage_form: string;
+    price: number;
+    stock: number;
+  }>;
 }
 
 interface CustomerPortalViewProps {
@@ -56,7 +64,7 @@ interface CustomerPortalViewProps {
 
 export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPortalViewProps) {
   const { user, login, logout, fetchSession } = useAuthStore();
-  const { cart, addItem, fetchCart } = useCartStore();
+  const { cart, addItem, addCustomRxItem, fetchCart } = useCartStore();
 
   const [activeTab, setActiveTab] = useState<"search" | "scanner" | "ailment" | "orders">("search");
   const [customerOrders, setCustomerOrders] = useState<Array<Order & { payment_transaction_id?: string; payment_method?: string; refund_status?: string }>>([]);
@@ -131,9 +139,27 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
     is_emergency?: boolean;
     emergency_message?: string | null;
     recommended_medicines?: TriageOutput["recommended_medicines"];
+    recommended_skus?: TriageOutput["recommended_skus"];
     ddi_warnings?: Array<{ severity: string; medicine_a: string; medicine_b: string; description: string }>;
     disclaimer?: string;
   }>>([]);
+  const [addedCartKeys, setAddedCartKeys] = useState<Record<string, boolean>>({});
+
+  const markAddedToCart = (key: string) => {
+    setAddedCartKeys((prev) => ({ ...prev, [key]: true }));
+    setTimeout(() => {
+      setAddedCartKeys((prev) => ({ ...prev, [key]: false }));
+    }, 2500);
+  };
+
+  const handleDirectAddSku = async (medId: number, key: string) => {
+    try {
+      await addItem(medId, 1);
+      markAddedToCart(key);
+    } catch {
+      // Handled by cart store error state
+    }
+  };
 
   const isAuthenticated = Boolean(user && user.email);
 
@@ -368,6 +394,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
           is_emergency: Boolean(out.is_emergency),
           emergency_message: out.emergency_message ? String(out.emergency_message) : null,
           recommended_medicines: (out.recommended_medicines as TriageOutput["recommended_medicines"]) || [],
+          recommended_skus: (out.recommended_skus as TriageOutput["recommended_skus"]) || [],
           ddi_warnings: (out.ddi_warnings as Array<{ severity: string; medicine_a: string; medicine_b: string; description: string }>) || [],
           disclaimer: out.disclaimer ? String(out.disclaimer) : undefined,
         },
@@ -996,25 +1023,86 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                               <span className="text-[11px] text-slate-400 truncate max-w-md">
                                 Line: {item.dosage_instructions}
                               </span>
-                              <div className="flex items-center gap-2">
-                                {!isVerified && item.matched_medicine && (
-                                  <button
-                                    type="button"
-                                    onClick={markVerified}
-                                    className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
-                                  >
-                                    Confirm &amp; Verify
-                                  </button>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {item.matched_medicine ? (
+                                  <>
+                                    {!isVerified && (
+                                      <button
+                                        type="button"
+                                        onClick={markVerified}
+                                        className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                                      >
+                                        Confirm &amp; Verify
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => item.matched_medicine && void handleDirectAddSku(item.matched_medicine.id, `rx-${idx}-${item.matched_medicine.id}`)}
+                                      className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
+                                    >
+                                      {addedCartKeys[`rx-${idx}-${item.matched_medicine.id}`] ? (
+                                        <>
+                                          <Check className="h-3 w-3" />
+                                          <span>Added to Cart</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Plus className="h-3 w-3" />
+                                          <span>Add to Cart</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        markVerified();
+                                        await addCustomRxItem({
+                                          name: item.extracted_medicine_name,
+                                          strength: item.strength,
+                                          dosage_form: item.dosage_form,
+                                          unit_price: 120,
+                                          quantity: 1,
+                                        });
+                                        markAddedToCart(`rx-custom-${idx}`);
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
+                                    >
+                                      {addedCartKeys[`rx-custom-${idx}`] ? (
+                                        <>
+                                          <Check className="h-3 w-3" />
+                                          <span>Added to Cart</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Plus className="h-3 w-3" />
+                                          <span>Confirm &amp; Add to Cart</span>
+                                        </>
+                                      )}
+                                    </button>
+                                    {item.salt_alternative && (
+                                      <button
+                                        type="button"
+                                        onClick={() => item.salt_alternative && void handleDirectAddSku(item.salt_alternative.id, `rx-alt-${idx}-${item.salt_alternative.id}`)}
+                                        className="px-3 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-semibold text-xs cursor-pointer flex items-center gap-1"
+                                      >
+                                        {addedCartKeys[`rx-alt-${idx}-${item.salt_alternative.id}`] ? (
+                                          <>
+                                            <Check className="h-3 w-3" />
+                                            <span>Added {item.salt_alternative.name}</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Plus className="h-3 w-3" />
+                                            <span>Add Stocked Tablet Alternative ({item.salt_alternative.name})</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
+                                  </>
                                 )}
-                                <button
-                                  type="button"
-                                  disabled={!isVerified || !item.matched_medicine}
-                                  onClick={() => item.matched_medicine && addItem(item.matched_medicine.id, 1)}
-                                  className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
-                                >
-                                  <Plus className="h-3 w-3" />
-                                  <span>{isVerified ? "Add to Cart" : "Verify Before Adding"}</span>
-                                </button>
                               </div>
                             </div>
                           </div>
@@ -1152,39 +1240,65 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                               </div>
                             )}
 
-                            {msg.recommended_medicines && msg.recommended_medicines.length > 0 && (
+                            {((msg.recommended_skus && msg.recommended_skus.length > 0) || (msg.recommended_medicines && msg.recommended_medicines.length > 0)) && (
                               <div className="space-y-2.5 pt-3 border-t border-slate-800">
                                 <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-emerald-400 text-[11px]">
                                   <Pill className="h-3.5 w-3.5" />
-                                  <span>Verified Catalogue OTC Options</span>
+                                  <span>Verified In-Stock OTC Options</span>
                                 </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                  {msg.recommended_medicines.map((rec) => {
-                                    const price = rec.unit_price ?? rec.mrp ?? 0;
-                                    const stock = rec.stock_quantity ?? 0;
+                                  {(msg.recommended_skus && msg.recommended_skus.length > 0
+                                    ? msg.recommended_skus
+                                    : (msg.recommended_medicines || [])
+                                        .filter((r) => (r.stock_quantity ?? 0) > 0)
+                                        .map((r) => ({
+                                          id: r.id,
+                                          name: r.name,
+                                          strength: r.strength || "",
+                                          dosage_form: r.dosage_form || "Tablet",
+                                          price: r.unit_price ?? r.mrp ?? 0,
+                                          stock: r.stock_quantity ?? 0,
+                                        }))
+                                  ).map((sku) => {
+                                    const cartKey = `ai-${idx}-${sku.id}`;
+                                    const isAdded = Boolean(addedCartKeys[cartKey]);
                                     return (
                                       <div
-                                        key={rec.id}
-                                        className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2"
+                                        key={sku.id}
+                                        className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2.5"
                                       >
                                         <div className="min-w-0">
-                                          <div className="font-bold text-white truncate">{rec.name}</div>
+                                          <div className="font-bold text-white truncate">{sku.name}</div>
                                           <div className="text-[11px] text-slate-400 truncate">
-                                            {rec.generic_name} · {rec.dosage_form}
+                                            {sku.strength ? `${sku.strength} · ` : ""}{sku.dosage_form}
                                           </div>
                                           <div className="flex items-center gap-2 mt-1 text-[11px]">
-                                            <span className="font-semibold text-cyan-400">₹{price}</span>
+                                            <span className="font-semibold text-cyan-400">₹{Number(sku.price || 0).toFixed(2)}</span>
                                             <span className="text-emerald-400 font-medium">
-                                              {stock > 0 ? `${stock} in stock` : "Available"}
+                                              {sku.stock} in stock
                                             </span>
                                           </div>
                                         </div>
                                         <button
                                           type="button"
-                                          onClick={() => addItem(rec.id, 1)}
-                                          className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer transition-colors"
+                                          onClick={() => void handleDirectAddSku(sku.id, cartKey)}
+                                          className={`px-3 py-1.5 rounded-lg font-bold text-[11px] shrink-0 cursor-pointer transition-colors flex items-center gap-1 ${
+                                            isAdded
+                                              ? "bg-emerald-500 text-slate-950"
+                                              : "bg-cyan-500 hover:bg-cyan-400 text-slate-950"
+                                          }`}
                                         >
-                                          Add
+                                          {isAdded ? (
+                                            <>
+                                              <Check className="h-3 w-3" />
+                                              <span>Added to Cart</span>
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Plus className="h-3 w-3" />
+                                              <span>Add to Cart</span>
+                                            </>
+                                          )}
                                         </button>
                                       </div>
                                     );

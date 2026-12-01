@@ -336,14 +336,21 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
                       className="p-3.5 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 flex items-start justify-between gap-3"
                     >
                       <div className="flex-1 min-w-0">
-                        <div className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
-                          {item.name}
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
+                            {item.name}
+                          </span>
+                          {item.requires_pharmacist_review && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 shrink-0">
+                              Pharmacist Review
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
                           {item.generic_name} • {item.dosage_form}
                         </div>
                         <div className="text-xs font-bold text-slate-800 dark:text-slate-200 mt-1">
-                          ₹{item.unit_price.toFixed(2)} × {item.quantity} = ₹{item.line_total.toFixed(2)}
+                          ₹{item.unit_price.toFixed(2)} × {item.quantity} = ₹{(item.line_total ?? item.unit_price * item.quantity).toFixed(2)}
                         </div>
                       </div>
 
