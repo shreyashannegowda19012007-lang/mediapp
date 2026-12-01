@@ -19,9 +19,6 @@ interface CartState {
 }
 
 function calculatePricing(items: CartItem[]) {
-  for (const item of items) {
-    item.line_total = Math.round(item.unit_price * item.quantity * 100) / 100;
-  }
   const subtotal = items.reduce((sum, item) => sum + (item.unit_price * item.quantity), 0);
   const delivery_fee = subtotal >= 299 || items.length === 0 ? 0 : 25;
   const tax = Math.round(subtotal * 0.05 * 100) / 100;
@@ -168,13 +165,10 @@ export const useCartStore = create<CartState>((set, get) => ({
       const guestCart = getStoredGuestCart();
       const existing = guestCart.items.find((i) => i.medicine_id === medicineId);
       const unitPrice = medInfo ? medInfo.unit_price || medInfo.mrp || 45 : 45;
-      const mrp = medInfo ? medInfo.mrp || unitPrice : unitPrice;
 
       if (existing) {
         existing.quantity += quantity;
         existing.unit_price = unitPrice;
-        existing.mrp = mrp;
-        existing.line_total = Math.round(unitPrice * existing.quantity * 100) / 100;
       } else {
         const newItem: CartItem = {
           cart_item_id: Date.now() + Math.floor(Math.random() * 1000),
@@ -186,9 +180,9 @@ export const useCartStore = create<CartState>((set, get) => ({
           dosage_form: medInfo ? medInfo.dosage_form : "Tablet",
           category: medInfo ? medInfo.category : "General",
           prescription_required: medInfo ? medInfo.prescription_required : 0,
-          mrp: mrp,
           unit_price: unitPrice,
-          line_total: Math.round(unitPrice * quantity * 100) / 100,
+          mrp: medInfo ? medInfo.mrp ?? unitPrice : unitPrice,
+          line_total: unitPrice * quantity,
           is_available: 1,
           stock_quantity: 99,
         };

@@ -190,17 +190,37 @@ export function GenericPriceMatchModal({ isOpen, onClose, data }: GenericPriceMa
             </div>
           </>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-4 overflow-y-auto">
             <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-center space-y-2">
-              <ShieldCheck className="h-8 w-8 text-emerald-500 mx-auto" />
+              <ShieldCheck className="h-8 w-8 text-slate-400 mx-auto" />
               <div className="font-bold text-sm text-slate-800 dark:text-slate-200">{target.name}</div>
               <p className="text-xs text-slate-500">
-                This item is already optimized at ₹{target.mrp.toFixed(2)}. No lower-cost bioequivalent substitute exists.
+                {data.category_c_message || "No verified generic equivalent found."}
               </p>
             </div>
+
+            {data.therapeutic_alternatives && data.therapeutic_alternatives.length > 0 && (
+              <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/5 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
+                  Other Therapeutic Alternatives (Different Active Ingredient — Requires Professional Review)
+                </div>
+                <div className="space-y-1.5">
+                  {data.therapeutic_alternatives.slice(0, 3).map((alt) => (
+                    <div key={alt.id} className="flex items-center justify-between text-xs p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="min-w-0 pr-2">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">{alt.name}</div>
+                        <div className="text-[11px] text-slate-500 truncate">{alt.generic_name} · {alt.strength} · {alt.dosage_form}</div>
+                      </div>
+                      <span className="font-mono font-bold text-slate-700 dark:text-slate-300 shrink-0">₹{alt.price.toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <button
               onClick={handleKeepBrand}
-              className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold text-xs shadow-xs"
+              className="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-semibold text-xs shadow-xs cursor-pointer"
             >
               Add {target.name} to Cart
             </button>

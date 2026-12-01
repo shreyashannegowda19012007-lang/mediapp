@@ -367,6 +367,15 @@ class OrderService:
                 WHERE id = ?
             """, (target_status, order_id))
 
+            if target_status == "CANCELLED":
+                from app.services.financial_service import FinancialService
+                FinancialService.reverse_order_earnings_and_refund(
+                    order_id, notes or "Order cancelled", conn=managed_conn
+                )
+            elif target_status == "DELIVERED":
+                from app.services.financial_service import FinancialService
+                FinancialService.record_order_completion_earnings(order_id, conn=managed_conn)
+
             # Record status history audit
             cur.execute("""
                 INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, role, notes)

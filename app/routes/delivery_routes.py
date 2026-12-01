@@ -739,3 +739,23 @@ def get_delivery_history():
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     return jsonify({"status": "success", "history": _get_completed_deliveries_for_user(session["user_id"])})
+
+
+@delivery_bp.route("/financials", methods=["GET"])
+@login_required
+@roles_required("delivery", "admin")
+def get_delivery_financials():
+    """Returns financial ledger breakdown for the authenticated delivery partner."""
+    try:
+        check_delivery_authorization()
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    user_id = session["user_id"]
+    if session.get("role") == "admin" and request.args.get("delivery_person_id", type=int):
+        user_id = request.args.get("delivery_person_id", type=int)
+    from app.services.financial_service import FinancialService
+    return jsonify({
+        "status": "success",
+        "delivery_person_id": user_id,
+        "financials": FinancialService.get_delivery_financials(user_id),
+    })

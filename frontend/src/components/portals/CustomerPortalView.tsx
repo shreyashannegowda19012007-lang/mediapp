@@ -18,9 +18,10 @@ import {
   Loader2,
   ChevronRight,
   ShieldCheck,
-  Pill
+  Pill,
+  RotateCcw
 } from "lucide-react";
-import { api, Medicine, GenericAlternative } from "@/lib/api";
+import { api, Medicine, GenericAlternative, StructuredPrescriptionItem, Order } from "@/lib/api";
 import { useAuthStore } from "@/store/useAuthStore";
 import { useCartStore } from "@/store/useCartStore";
 import { useRealtimeSync, RealtimeEvent } from "@/lib/useRealtimeSync";
@@ -61,6 +62,21 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   const [orderFilter, setOrderFilter] = useState<"current" | "completed" | "cancelled" | "rejected">("current");
   const [selectedOrderDetail, setSelectedOrderDetail] = useState<Record<string, unknown> | null>(null);
   const [pendingCartPrompt, setPendingCartPrompt] = useState<{ medicine_id: number; name?: string } | null>(null);
+  const [customerOrders, setCustomerOrders] = useState<Array<Order & { payment_transaction_id?: string; payment_method?: string; refund_status?: string }>>([]);
+  const [isLoadingOrders, setIsLoadingOrders] = useState(false);
+
+  const loadCustomerOrders = async () => {
+    if (!isAuthenticated) return;
+    setIsLoadingOrders(true);
+    try {
+      const res = await api.orders.list();
+      setCustomerOrders((res.orders || []) as Array<Order & { payment_transaction_id?: string; payment_method?: string; refund_status?: string }>);
+    } catch {
+      // Keep existing
+    } finally {
+      setIsLoadingOrders(false);
+    }
+  };
   
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
@@ -74,13 +90,25 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   const [scanStep, setScanStep] = useState<"idle" | "uploading" | "reading" | "matched" | "unreadable">("idle");
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [scanMatchedMedicines, setScanMatchedMedicines] = useState<Medicine[]>([]);
+  const [scanStructuredItems, setScanStructuredItems] = useState<StructuredPrescriptionItem[]>([]);
+  const [scanOcrMeta, setScanOcrMeta] = useState<{ provider?: string; confidence?: number; rawText?: string }>({});
   const [scannerError, setScannerError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Ailment Assistant state
+  // Ailment Assistant state (Multi-turn Gemini conversation)
   const [ailmentQuery, setAilmentQuery] = useState("");
   const [isTriaging, setIsTriaging] = useState(false);
-  const [triageResult, setTriageResult] = useState<TriageOutput | null>(null);
+  const [triageError, setTriageError] = useState<string | null>(null);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [ailmentMessages, setAilmentMessages] = useState<Array<{
+    role: "user" | "model";
+    text: string;
+    is_emergency?: boolean;
+    emergency_message?: string | null;
+    recommended_medicines?: TriageOutput["recommended_medicines"];
+    ddi_warnings?: Array<{ severity: string; medicine_a: string; medicine_b: string; description: string }>;
+    disclaimer?: string;
+  }>>([]);
 
   const isAuthenticated = Boolean(user && user.email);
   const [liveOrderNotice, setLiveOrderNotice] = useState<string | null>(null);
@@ -172,15 +200,20 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
         const meds = res.medicines || [];
         setSearchResults(meds);
 
-        // Fetch generic alternative only for the first result to avoid duplicate/excessive API requests
-        if (meds.length > 0 && !selectedGenericInfo[meds[0].id]) {
-          try {
-            const gen = await api.medicines.getGenericAlternatives(meds[0].id);
-            if (gen && gen.alternatives && gen.alternatives.length > 0) {
-              setSelectedGenericInfo((prev) => ({ ...prev, [meds[0].id]: gen }));
+        // Fetch verified generic alternatives for displayed results (up to 10)
+        const toFetch = meds.slice(0, 10).filter((m) => !selectedGenericInfo[m.id]);
+        if (toFetch.length > 0) {
+          const results = await Promise.allSettled(
+            toFetch.map((m) => api.medicines.getGenericAlternatives(m.id).then((gen) => ({ id: m.id, gen })))
+          );
+          const updates: { [medId: number]: GenericAlternative } = {};
+          for (const r of results) {
+            if (r.status === "fulfilled" && r.value.gen) {
+              updates[r.value.id] = r.value.gen;
             }
-          } catch {
-            // Ignore optional generic enrichment error
+          }
+          if (Object.keys(updates).length > 0) {
+            setSelectedGenericInfo((prev) => ({ ...prev, ...updates }));
           }
         }
       } catch (err) {
@@ -259,14 +292,44 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
         throw new Error("No prescription document selected.");
       }
 
-      const res = isAuthenticated
+      const res = (isAuthenticated
         ? await api.prescriptions.upload(targetFile)
-        : await api.prescriptions.scan(targetFile);
+        : await api.prescriptions.scan(targetFile)) as {
+        detected_medicines?: string[];
+        structured_items?: StructuredPrescriptionItem[];
+        ocr_provider?: string;
+        ocr_confidence?: number;
+        raw_text?: string;
+        extracted_text?: string;
+      };
       const detected = res.detected_medicines || [];
+      const structured = res.structured_items || [];
+      setScanOcrMeta({
+        provider: res.ocr_provider,
+        confidence: res.ocr_confidence,
+        rawText: res.raw_text || res.extracted_text,
+      });
 
-      if (detected.length > 0) {
+      if (structured.length > 0 || detected.length > 0) {
+        setScanStructuredItems(structured);
         // Query genuine database catalogue for detected formulations
         const matched: Medicine[] = [];
+        for (const item of structured) {
+          if (item.matched_medicine && !matched.some((m) => m.id === item.matched_medicine!.id)) {
+            matched.push({
+              id: item.matched_medicine.id,
+              name: item.matched_medicine.name,
+              generic_name: item.matched_medicine.generic_name,
+              strength: item.matched_medicine.strength,
+              dosage_form: item.matched_medicine.dosage_form,
+              category: "Prescription",
+              manufacturer: "Verified",
+              prescription_required: item.matched_medicine.prescription_required,
+              mrp: item.matched_medicine.mrp,
+              unit_price: item.matched_medicine.mrp,
+            });
+          }
+        }
         for (const medName of detected.slice(0, 6)) {
           try {
             const cleanToken = medName.split(" ")[0].replace(/[^a-zA-Z]/g, "");
@@ -283,16 +346,18 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
             // Continue resolution
           }
         }
-        if (matched.length > 0) {
+        if (structured.length > 0 || matched.length > 0) {
           setScanMatchedMedicines(matched);
           setScanStep("matched");
         } else {
           setScanMatchedMedicines([]);
+          setScanStructuredItems([]);
           setScanStep("unreadable");
           setScannerError("Prescription text was extracted, but no matching medications were found in the dispensary catalogue.");
         }
       } else {
         setScanMatchedMedicines([]);
+        setScanStructuredItems([]);
         setScanStep("unreadable");
       }
     } catch (err: unknown) {
@@ -319,52 +384,54 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
     }
   };
 
-  // Handle Ailment Triage
-  const handleTriageSubmit = async (queryText?: string) => {
-    const q = queryText || ailmentQuery;
-    if (!q.trim()) return;
+  // Handle Multi-Turn Ailment Consultation (Real Gemini API)
+  const handleTriageSubmit = async (queryText?: string, forceNew = false) => {
+    const q = (queryText ?? ailmentQuery).trim();
+    if (!q || isTriaging) return;
     setIsTriaging(true);
+    setTriageError(null);
+    const activeHistory = forceNew
+      ? []
+      : ailmentMessages.map((m) => ({ role: m.role, text: m.text }));
+    const nextUserMsg = { role: "user" as const, text: q };
+    setAilmentMessages((prev) => (forceNew ? [nextUserMsg] : [...prev, nextUserMsg]));
+    if (!queryText) setAilmentQuery("");
+
     try {
-      const res = await api.ai.consult(q);
-      interface AIResult {
-        condition_name?: string;
-        category?: string;
-        confidence?: number;
-        response?: string;
-        is_emergency?: boolean;
-        emergency_message?: string;
-        disclaimer?: string;
-        recommended_medicines?: Medicine[];
-        ml_prediction?: {
-          condition_name?: string;
-          category?: string;
-          confidence?: number;
-        };
-      }
-      const out = (res?.result || {}) as AIResult;
-      setTriageResult({
-        condition: out.ml_prediction?.condition_name || out.condition_name || "Clinical Condition Analysis",
-        category: out.ml_prediction?.category,
-        confidence: out.ml_prediction?.confidence,
-        response: out.response || "Clinical guidance unavailable. Please consult a healthcare provider.",
-        is_emergency: Boolean(out.is_emergency),
-        emergency_message: out.emergency_message || null,
-        disclaimer: out.disclaimer,
-        recommended_medicines: out.recommended_medicines || [],
+      const res = await api.ai.consult(q, {
+        history: activeHistory,
+        conversation_id: forceNew ? null : conversationId,
+        new_conversation: forceNew,
       });
+      const out = (res?.result || {}) as Record<string, unknown>;
+      if (out.conversation_id) {
+        setConversationId(String(out.conversation_id));
+      }
+      setAilmentMessages((prev) => [
+        ...prev,
+        {
+          role: "model",
+          text: String(out.response || "No response received from AI assistant."),
+          is_emergency: Boolean(out.is_emergency),
+          emergency_message: out.emergency_message ? String(out.emergency_message) : null,
+          recommended_medicines: (out.recommended_medicines as TriageOutput["recommended_medicines"]) || [],
+          ddi_warnings: (out.ddi_warnings as Array<{ severity: string; medicine_a: string; medicine_b: string; description: string }>) || [],
+          disclaimer: out.disclaimer ? String(out.disclaimer) : undefined,
+        },
+      ]);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "AI Assistant service error";
-      setTriageResult({
-        condition: "Service Configuration Notice",
-        response: `Clinical AI Service Notice: ${msg}. If running in real production mode, please configure GEMINI_API_KEY on the backend server.`,
-        is_emergency: false,
-        emergency_message: null,
-        disclaimer: "System Diagnostic Advisory",
-        recommended_medicines: [],
-      });
+      setTriageError(msg);
     } finally {
       setIsTriaging(false);
     }
+  };
+
+  const handleNewConversation = () => {
+    setConversationId(null);
+    setAilmentMessages([]);
+    setTriageError(null);
+    setAilmentQuery("");
   };
 
   return (
@@ -523,13 +590,14 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
               onClick={() => {
                 setActiveTab("orders");
                 void fetchCustomerOrders();
+                void loadCustomerOrders();
               }}
               className={`relative pb-2 px-3 sm:px-4 text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer ${
                 activeTab === "orders" ? "text-cyan-400" : "text-slate-400 hover:text-slate-200"
               }`}
             >
               <Package className="h-4 w-4" />
-              <span>My Orders {orders.length > 0 ? `(${orders.length})` : ""}</span>
+              <span>My Orders &amp; Payments {orders.length > 0 ? `(${orders.length})` : ""}</span>
               {activeTab === "orders" && (
                 <span className="absolute bottom-[-17px] left-0 right-0 h-0.5 bg-cyan-400 rounded-full" />
               )}
@@ -642,15 +710,38 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                             </div>
                             <div className="text-xs text-slate-400">
                               Active Molecule: <span className="text-slate-300 font-medium">{medicine.generic_name}</span>
+                              {medicine.strength ? <span> · {medicine.strength}</span> : null}
+                              {medicine.dosage_form ? <span> · {medicine.dosage_form}</span> : null}
                             </div>
 
-                            {/* Bioequivalent generic match callout */}
-                            {cheaperAlt && (
-                              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/40 text-[11px] text-emerald-400 font-medium mt-1">
-                                <Sparkles className="h-3 w-3 text-emerald-400" />
-                                <span>Cheaper Generic: <strong>{cheaperAlt.name}</strong> (₹{cheaperAlt.price}) · Save {cheaperAlt.savings_pct}%</span>
+                            {/* Category A: Verified Bioequivalent Generic Alternative with Buy Action */}
+                            {cheaperAlt ? (
+                              <div className="flex flex-wrap items-center gap-2 mt-2 p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-700/50 text-[11px]">
+                                <div className="flex-1 min-w-[200px] text-emerald-300 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 font-bold text-emerald-400">
+                                    <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                                    <span>Verified Generic Alternative: {cheaperAlt.name}</span>
+                                  </div>
+                                  <div className="text-slate-300">
+                                    {cheaperAlt.generic_name} · {cheaperAlt.strength} · {cheaperAlt.dosage_form}
+                                  </div>
+                                  <div className="text-emerald-400 font-semibold">
+                                    ₹{cheaperAlt.price.toFixed(2)} (vs ₹{(medicine.unit_price || medicine.mrp || 0).toFixed(2)}) · Save ₹{cheaperAlt.savings_amount.toFixed(2)} ({cheaperAlt.savings_pct}%)
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => addItem(cheaperAlt.id, 1)}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer shrink-0 transition-colors"
+                                >
+                                  Buy Alternative
+                                </button>
                               </div>
-                            )}
+                            ) : gen ? (
+                              <div className="text-[11px] text-slate-500 mt-1">
+                                No verified generic equivalent found.
+                              </div>
+                            ) : null}
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
@@ -793,18 +884,33 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                 </div>
               )}
 
-              {/* Extracted Medicines Results */}
+              {/* Editable OCR Verification Interface */}
               {scanStep === "matched" && (
-                <div className="text-left space-y-3 pt-4 border-t border-slate-800 max-w-md mx-auto">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                      <ShieldCheck className="h-4 w-4" />
-                      <span>OCR Extraction Complete · {scanMatchedMedicines.length} Formulation(s) Resolved</span>
-                    </span>
+                <div className="text-left space-y-4 pt-4 border-t border-slate-800 max-w-3xl mx-auto">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <span className="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                        <ShieldCheck className="h-4 w-4" />
+                        <span>
+                          OCR Extraction Complete · {scanStructuredItems.length || scanMatchedMedicines.length} Item(s)
+                        </span>
+                      </span>
+                      {scanOcrMeta.provider && (
+                        <div className="text-[11px] text-slate-400">
+                          Engine: <span className="font-mono text-slate-300">{scanOcrMeta.provider}</span> · Overall Confidence:{" "}
+                          <span className="font-mono text-cyan-400">
+                            {Math.round((scanOcrMeta.confidence || 0) * 100)}%
+                          </span>{" "}
+                          · Original file preserved for pharmacist verification
+                        </div>
+                      )}
+                    </div>
                     <button
+                      type="button"
                       onClick={() => {
                         setScanStep("idle");
                         setScannerError(null);
+                        setScanStructuredItems([]);
                       }}
                       className="text-xs text-cyan-400 hover:underline cursor-pointer"
                     >
@@ -812,26 +918,189 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                     </button>
                   </div>
 
-                  <div className="space-y-2">
-                    {scanMatchedMedicines.map((m) => (
-                      <div
-                        key={m.id}
-                        className="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs"
-                      >
-                        <div>
-                          <div className="font-bold text-white">{m.name}</div>
-                          <div className="text-slate-400 text-[11px]">{m.generic_name} · ₹{(m.unit_price || m.mrp || 50).toFixed(2)}</div>
-                        </div>
-                        <button
-                          onClick={() => void handleAddToCart(m.id, m.name)}
-                          className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
+                  {scanStructuredItems.length > 0 ? (
+                    <div className="space-y-3">
+                      {scanStructuredItems.map((item, idx) => {
+                        const isVerified = item.verification_status === "verified_match" && Boolean(item.matched_medicine);
+                        const updateField = (field: keyof StructuredPrescriptionItem, val: string) => {
+                          setScanStructuredItems((prev) =>
+                            prev.map((it, i) => (i === idx ? { ...it, [field]: val } : it))
+                          );
+                        };
+                        const markVerified = () => {
+                          if (!item.matched_medicine) return;
+                          setScanStructuredItems((prev) =>
+                            prev.map((it, i) =>
+                              i === idx ? { ...it, verification_status: "verified_match" } : it
+                            )
+                          );
+                        };
+                        const isUnknown = (v: string) => !v || v.toLowerCase().includes("unknown");
+
+                        return (
+                          <div
+                            key={idx}
+                            className={`p-4 rounded-xl bg-[#0e1626] border space-y-3 text-xs ${
+                              isVerified ? "border-emerald-500/40" : "border-amber-500/50"
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                    isVerified
+                                      ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                                      : "bg-amber-500/15 text-amber-400 border border-amber-500/30"
+                                  }`}
+                                >
+                                  {isVerified ? "Verified Match" : "Uncertain — Requires Verification"}
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-400">
+                                  Confidence: {Math.round((item.confidence || 0) * 100)}%
+                                </span>
+                              </div>
+                              {item.matched_medicine ? (
+                                <div className="text-[11px] text-cyan-300 font-semibold">
+                                  Matched SKU: {item.matched_medicine.name} (₹{Number(item.matched_medicine.mrp || 0).toFixed(2)})
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-amber-400 font-semibold">
+                                  No exact catalogue match — manual pharmacist review required
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Extracted Medicine
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.extracted_medicine_name}
+                                  onChange={(e) => updateField("extracted_medicine_name", e.target.value)}
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Strength
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.strength}
+                                  onChange={(e) => updateField("strength", e.target.value)}
+                                  className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-slate-100 text-xs ${
+                                    isUnknown(item.strength) ? "border-amber-500/60" : "border-slate-700"
+                                  }`}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Dosage Form
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.dosage_form}
+                                  onChange={(e) => updateField("dosage_form", e.target.value)}
+                                  className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-slate-100 text-xs ${
+                                    isUnknown(item.dosage_form) ? "border-amber-500/60" : "border-slate-700"
+                                  }`}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Frequency
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.frequency}
+                                  onChange={(e) => updateField("frequency", e.target.value)}
+                                  className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-slate-100 text-xs ${
+                                    isUnknown(item.frequency) ? "border-amber-500/60" : "border-slate-700"
+                                  }`}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Duration
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.duration}
+                                  onChange={(e) => updateField("duration", e.target.value)}
+                                  className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-slate-100 text-xs ${
+                                    isUnknown(item.duration) ? "border-amber-500/60" : "border-slate-700"
+                                  }`}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] uppercase text-slate-400 block mb-1">
+                                  Quantity
+                                </label>
+                                <input
+                                  type="text"
+                                  value={item.quantity}
+                                  onChange={(e) => updateField("quantity", e.target.value)}
+                                  className={`w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border text-slate-100 text-xs ${
+                                    isUnknown(item.quantity) ? "border-amber-500/60" : "border-slate-700"
+                                  }`}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                              <span className="text-[11px] text-slate-400 truncate max-w-md">
+                                Line: {item.dosage_instructions}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                {!isVerified && item.matched_medicine && (
+                                  <button
+                                    type="button"
+                                    onClick={markVerified}
+                                    className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                                  >
+                                    Confirm &amp; Verify
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={!isVerified || !item.matched_medicine}
+                                  onClick={() => item.matched_medicine && void handleAddToCart(item.matched_medicine.id, item.matched_medicine.name)}
+                                  className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                  <span>{isVerified ? "Add to Cart" : "Verify Before Adding"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {scanMatchedMedicines.map((m) => (
+                        <div
+                          key={m.id}
+                          className="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs"
                         >
-                          <Plus className="h-3 w-3" />
-                          <span>Add to Cart</span>
-                        </button>
-                      </div>
-                    ))}
-                  </div>
+                          <div>
+                            <div className="font-bold text-white">{m.name}</div>
+                            <div className="text-slate-400 text-[11px]">{m.generic_name} · ₹{(m.unit_price || m.mrp || 50).toFixed(2)}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleAddToCart(m.id, m.name)}
+                            className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
+                          >
+                            <Plus className="h-3 w-3" />
+                            <span>Add to Cart</span>
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -839,44 +1108,182 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
 
           {/* TAB 3: AI Ailment Specialist */}
           {activeTab === "ailment" && (
-            <div className="space-y-6">
-              <div className="text-center">
-                <h3 className="text-lg sm:text-xl font-bold text-white mb-1">
-                  AI Ailment Specialist &amp; Symptom Triage
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Describe symptoms or select common condition protocols for safe, tailored OTC active formulations.
-                </p>
-              </div>
-
-              {/* Quick condition chips */}
-              <div className="flex flex-wrap gap-2 justify-center">
-                {[
-                  "Acid reflux & heartburn",
-                  "Mild acute fever & chills",
-                  "Tension headache & eye strain",
-                  "Seasonal allergies & hives",
-                  "Loose motions & diarrhea",
-                  "Sore throat & painful swallowing",
-                  "Mouth ulcers & canker sores",
-                  "Muscle sprain & sports strain",
-                  "Nausea & motion sickness",
-                  "Gas & abdominal bloating"
-                ].map((chip) => (
+            <div className="space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-lg sm:text-xl font-bold text-white mb-0.5">
+                    AI Ailment Specialist &amp; Symptom Triage
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Powered by Google Gemini grounded in MediApp&apos;s verified catalogue and DDI engine. No sign-in required.
+                  </p>
+                </div>
+                {ailmentMessages.length > 0 && (
                   <button
-                    key={chip}
-                    onClick={() => {
-                      setAilmentQuery(chip);
-                      handleTriageSubmit(chip);
-                    }}
-                    className="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer"
+                    id="btn-ailment-new-chat"
+                    type="button"
+                    onClick={handleNewConversation}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer shrink-0 self-start"
                   >
-                    {chip}
+                    <RotateCcw className="h-3.5 w-3.5 text-cyan-400" />
+                    <span>New Conversation</span>
                   </button>
-                ))}
+                )}
               </div>
 
-              {/* Query Input */}
+              {/* Quick condition chips (shown when starting fresh) */}
+              {ailmentMessages.length === 0 && (
+                <div className="flex flex-wrap gap-2 justify-center">
+                  {[
+                    "I have a headache and mild fever.",
+                    "Acid reflux & heartburn after dinner",
+                    "Seasonal allergies & sneezing",
+                    "Loose motions & dehydration",
+                    "Sore throat & painful swallowing",
+                    "Muscle sprain after exercise",
+                  ].map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => handleTriageSubmit(chip, true)}
+                      className="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer"
+                    >
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Multi-Turn Conversation Thread */}
+              {ailmentMessages.length > 0 && (
+                <div className="space-y-4 max-h-[480px] overflow-y-auto pr-1">
+                  {ailmentMessages.map((msg, idx) => (
+                    <div
+                      key={idx}
+                      className={
+                        msg.role === "user"
+                          ? "ml-auto max-w-[85%] p-3.5 rounded-2xl bg-cyan-600/20 border border-cyan-500/30 text-xs sm:text-sm text-cyan-100"
+                          : "space-y-3"
+                      }
+                    >
+                      {msg.role === "user" ? (
+                        <div>{msg.text}</div>
+                      ) : (
+                        <>
+                          {msg.is_emergency && (
+                            <div className="p-4 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-start gap-3 text-rose-200">
+                              <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+                              <div className="space-y-1 text-xs">
+                                <div className="font-bold text-rose-300 uppercase tracking-wider">
+                                  Emergency Red-Flag Alert (Call 112 / 911 Immediately)
+                                </div>
+                                <p className="leading-relaxed">
+                                  {msg.emergency_message || "Seek immediate emergency medical evaluation at the nearest hospital."}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="p-4 sm:p-5 rounded-2xl bg-[#0e1626] border border-slate-800 space-y-3 text-xs">
+                            <div className="flex items-center gap-2 pb-2 border-b border-slate-800/80">
+                              <ShieldCheck className="h-4 w-4 text-cyan-400" />
+                              <span className="font-bold text-cyan-400 text-xs uppercase tracking-wider">
+                                MediApp Gemini Health Assistant
+                              </span>
+                            </div>
+
+                            <div className="text-slate-200 leading-relaxed whitespace-pre-line">
+                              {msg.text}
+                            </div>
+
+                            {msg.ddi_warnings && msg.ddi_warnings.length > 0 && (
+                              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 space-y-1">
+                                <div className="font-bold text-[11px] uppercase tracking-wider">
+                                  DDI Safety Notice
+                                </div>
+                                {msg.ddi_warnings.map((w, wIdx) => (
+                                  <div key={wIdx} className="text-[11px]">
+                                    <strong>{w.medicine_a} + {w.medicine_b} ({w.severity}):</strong> {w.description}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {msg.recommended_medicines && msg.recommended_medicines.length > 0 && (
+                              <div className="space-y-2.5 pt-3 border-t border-slate-800">
+                                <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-emerald-400 text-[11px]">
+                                  <Pill className="h-3.5 w-3.5" />
+                                  <span>Verified Catalogue OTC Options</span>
+                                </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                  {msg.recommended_medicines.map((rec) => {
+                                    const price = rec.unit_price ?? rec.mrp ?? 0;
+                                    const stock = rec.stock_quantity ?? 0;
+                                    return (
+                                      <div
+                                        key={rec.id}
+                                        className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2"
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="font-bold text-white truncate">{rec.name}</div>
+                                          <div className="text-[11px] text-slate-400 truncate">
+                                            {rec.generic_name} · {rec.dosage_form}
+                                          </div>
+                                          <div className="flex items-center gap-2 mt-1 text-[11px]">
+                                            <span className="font-semibold text-cyan-400">₹{price}</span>
+                                            <span className="text-emerald-400 font-medium">
+                                              {stock > 0 ? `${stock} in stock` : "Available"}
+                                            </span>
+                                          </div>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => addItem(rec.id, 1)}
+                                          className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer transition-colors"
+                                        >
+                                          Add
+                                        </button>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+
+                            {msg.disclaimer && (
+                              <div className="pt-2 border-t border-slate-800/60 text-[10px] text-slate-500">
+                                {msg.disclaimer}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ))}
+
+                  {isTriaging && (
+                    <div className="p-4 rounded-2xl bg-[#0e1626] border border-slate-800 flex items-center gap-2 text-xs text-cyan-400">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Consulting Gemini clinical assistant...</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Error Banner (No silent fallback) */}
+              {triageError && (
+                <div className="p-4 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-start gap-3 text-rose-200 text-xs">
+                  <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold text-rose-300 uppercase tracking-wider">
+                      AI Service Configuration / API Error
+                    </div>
+                    <p>{triageError}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Query / Follow-up Input */}
               <div className="flex gap-2">
                 <input
                   id="ailment-query-input"
@@ -884,107 +1291,106 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                   value={ailmentQuery}
                   onChange={(e) => setAilmentQuery(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && ailmentQuery.trim()) {
+                    if (e.key === "Enter" && ailmentQuery.trim() && !isTriaging) {
                       handleTriageSubmit();
                     }
                   }}
-                  placeholder="Describe symptoms in plain words..."
+                  placeholder={ailmentMessages.length > 0 ? "Answer follow-up questions or add details..." : "Describe your symptoms in natural language..."}
                   className="flex-1 bg-[#070d18] border border-slate-700/80 focus:border-cyan-400 rounded-xl px-4 py-3 text-xs sm:text-sm text-slate-100 placeholder-slate-500 outline-none"
                 />
                 <button
                   id="btn-ailment-assess"
+                  type="button"
                   onClick={() => handleTriageSubmit()}
                   disabled={isTriaging || !ailmentQuery.trim()}
-                  className="px-4 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs sm:text-sm disabled:opacity-50 transition-all cursor-pointer shrink-0"
+                  className="px-4 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs sm:text-sm disabled:opacity-50 transition-all cursor-pointer shrink-0 flex items-center gap-1.5"
                 >
-                  {isTriaging ? <Loader2 className="h-4 w-4 animate-spin" /> : "Assess"}
+                  {isTriaging ? <Loader2 className="h-4 w-4 animate-spin" /> : (ailmentMessages.length > 0 ? "Send" : "Assess")}
                 </button>
               </div>
+            </div>
+          )}
 
-              {/* Triage Output */}
-              {triageResult && (
-                <div className="space-y-4">
-                  {/* Emergency Red-Flag Alert */}
-                  {triageResult.is_emergency && (
-                    <div className="p-4 rounded-2xl bg-rose-500/15 border border-rose-500/40 flex items-start gap-3 text-rose-200">
-                      <AlertTriangle className="h-5 w-5 text-rose-400 shrink-0 mt-0.5" />
-                      <div className="space-y-1 text-xs">
-                        <div className="font-bold text-rose-300 uppercase tracking-wider">
-                          Emergency Red-Flag Alert (Call 112 / 911 Immediately)
+          {/* TAB 4: My Orders & Payments */}
+          {activeTab === "orders" && (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-lg font-bold text-white">Order History &amp; Simulated Payment Status</h3>
+                  <p className="text-xs text-slate-400">Authoritative order tracking, payment transaction IDs, and refund status (DEMO).</p>
+                </div>
+                {isAuthenticated && (
+                  <button
+                    type="button"
+                    onClick={() => void loadCustomerOrders()}
+                    className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer"
+                  >
+                    {isLoadingOrders ? "Refreshing..." : "Refresh"}
+                  </button>
+                )}
+              </div>
+
+              {!isAuthenticated ? (
+                <div className="p-8 rounded-2xl bg-[#0e1626] border border-slate-800 text-center space-y-3 text-xs">
+                  <p className="text-slate-300">Please sign in with Google to view your order history and payment receipts.</p>
+                  <button
+                    type="button"
+                    onClick={handleGoogleSignIn}
+                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    Sign in with Google
+                  </button>
+                </div>
+              ) : customerOrders.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-[#0e1626] border border-slate-800 text-center text-xs text-slate-400">
+                  No orders found on this account yet.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {customerOrders.map((ord) => (
+                    <div key={ord.id} className="p-4 rounded-xl bg-[#0e1626] border border-slate-800 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="font-mono font-bold text-white">{ord.id}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                            {ord.order_status || ord.status}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                            ord.payment_status === "paid"
+                              ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                              : ord.payment_status === "refunded"
+                              ? "bg-amber-500/15 text-amber-400 border border-amber-500/30"
+                              : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                          }`}>
+                            Payment: {ord.payment_status}
+                          </span>
                         </div>
-                        <p className="leading-relaxed">
-                          {triageResult.emergency_message || "Seek immediate emergency medical evaluation at the nearest hospital."}
-                        </p>
                       </div>
-                    </div>
-                  )}
-
-                  {/* 5-Pillar Structured Clinical Response */}
-                  <div className="p-5 rounded-2xl bg-[#0e1626] border border-slate-800 space-y-4 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
-                      <div className="flex items-center gap-2">
-                        <ShieldCheck className="h-4 w-4 text-cyan-400" />
-                        <span className="font-bold text-cyan-400 text-sm">
-                          {triageResult.condition}
-                        </span>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-400 pt-1">
+                        <div>
+                          <span className="block text-[10px] uppercase text-slate-500">Order Total</span>
+                          <span className="font-bold text-white">₹{Number(ord.total_amount || 0).toFixed(2)}</span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] uppercase text-slate-500">Method (DEMO)</span>
+                          <span className="text-slate-200">{ord.payment_method || "DEMO"}</span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] uppercase text-slate-500">Transaction ID</span>
+                          <span className="font-mono text-slate-300 truncate block">{ord.payment_transaction_id || "Pending"}</span>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] uppercase text-slate-500">Refund Status</span>
+                          <span className="text-slate-200">{ord.payment_status === "refunded" ? "Refunded (DEMO)" : "None"}</span>
+                        </div>
                       </div>
-                      {triageResult.category && (
-                        <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-[10px] font-semibold">
-                          {triageResult.category}
-                        </span>
+                      {ord.delivery_otp && ord.order_status !== "DELIVERED" && ord.order_status !== "CANCELLED" && (
+                        <div className="text-[11px] text-cyan-400 font-mono">
+                          Doorstep Handover OTP: <strong>{ord.delivery_otp}</strong>
+                        </div>
                       )}
                     </div>
-
-                    <div className="text-slate-300 leading-relaxed whitespace-pre-line font-normal">
-                      {triageResult.response}
-                    </div>
-
-                    {triageResult.recommended_medicines && triageResult.recommended_medicines.length > 0 && (
-                      <div className="space-y-2.5 pt-3 border-t border-slate-800">
-                        <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-emerald-400 text-[11px]">
-                          <Pill className="h-3.5 w-3.5" />
-                          <span>Live Stock Verified Dispensary Formulations</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                          {triageResult.recommended_medicines.map((rec) => {
-                            const price = rec.unit_price ?? rec.mrp ?? 0;
-                            const stock = rec.stock_quantity ?? 0;
-                            return (
-                              <div
-                                key={rec.id}
-                                className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between gap-2"
-                              >
-                                <div className="min-w-0">
-                                  <div className="font-bold text-white truncate">{rec.name}</div>
-                                  <div className="text-[11px] text-slate-400 truncate">
-                                    {rec.generic_name} · {rec.dosage_form}
-                                  </div>
-                                  <div className="flex items-center gap-2 mt-1 text-[11px]">
-                                    <span className="font-semibold text-cyan-400">₹{price}</span>
-                                    <span className="text-emerald-400 font-medium">
-                                      {stock > 0 ? `${stock} in stock` : "Available"}
-                                    </span>
-                                  </div>
-                                </div>
-                                <button
-                                  onClick={() => void handleAddToCart(rec.id, rec.name)}
-                                  className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer transition-colors"
-                                >
-                                  Add
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {triageResult.disclaimer && (
-                      <div className="pt-2 border-t border-slate-800/60 text-[10px] text-slate-500">
-                        {triageResult.disclaimer}
-                      </div>
-                    )}
-                  </div>
+                  ))}
                 </div>
               )}
             </div>

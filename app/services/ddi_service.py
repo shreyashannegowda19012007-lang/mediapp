@@ -121,57 +121,212 @@ class DDIService:
             "disclaimer": "This automated check evaluates known primary interactions. It is not an exhaustive substitute for consultation with a licensed pharmacist or physician."
         }
 
+    @staticmethod
+    def _parse_active_ingredients(generic_name: str) -> tuple[str, ...]:
+        """Parses generic_name into a canonical sorted tuple of active ingredients."""
+        if not generic_name:
+            return tuple()
+        base = generic_name.split("|")[0].lower()
+        base = re.sub(r"[\(\)\[\]\{\}]", " ", base)
+        base = re.sub(r"\b\d+(\.\d+)?\s*(mg|g|gm|mcg|ug|ml|iu|puff|%)(/\s*\d*(\.\d+)?\s*(ml|g))?\b", "", base)
+        salt_counterions = [
+            "hydrochloride", "hcl", "sodium", "potassium", "maleate", "succinate",
+            "tartrate", "fumarate", "mesylate", "besylate", "citrate", "sulfate",
+            "sulphate", "phosphate", "calcium", "acetate", "gluconate",
+            "monohydrate", "dihydrate", "trihydrate", "hydrate", "anhydrous",
+            "ip", "bp", "usp"
+        ]
+        for s in salt_counterions:
+            base = re.sub(rf"\b{s}\b", "", base)
+        parts = re.split(r"[\+\/&;]|\band\b|,", base)
+        cleaned = []
+        for p in parts:
+            tok = re.sub(r"\s+", " ", p).strip()
+            if len(tok) >= 3:
+                cleaned.append(tok)
+        return tuple(sorted(set(cleaned)))
+
+    @staticmethod
+    def _normalize_strength(strength: str) -> str:
+        if not strength:
+            return ""
+        s = strength.lower().strip()
+        s = re.sub(r"\s+", "", s)
+        s = s.replace("gm", "g").replace("mcg", "ug")
+        if "+" in s:
+            parts = sorted([p.strip() for p in s.split("+") if p.strip()])
+            return "+".join(parts)
+        return s
+
+    @staticmethod
+    def _dosage_form_group(dosage_form: str) -> tuple[str, str]:
+        """Returns (route, canonical_form_group)."""
+        f = (dosage_form or "").strip().lower()
+        if f in ("syrup", "suspension", "oral suspension", "oral solution", "solution", "elixir", "oral liquid"):
+            return ("oral", "oral_liquid")
+        if f in ("tablet", "tablets", "tab"):
+            return ("oral", "tablet")
+        if f in ("capsule", "capsules", "cap"):
+            return ("oral", "capsule")
+        if f in ("injection", "injectable", "vial", "ampoule", "infusion"):
+            return ("parenteral", "injection")
+        if f in ("cream", "ointment", "gel", "lotion", "topical"):
+            return ("topical", f)
+        if f in ("drops", "eye drops", "ear drops", "nasal drops"):
+            return ("drops", f)
+        if f in ("inhaler", "mdi", "dpi", "rotacaps", "respules"):
+            return ("inhalation", f)
+        if f in ("spray", "nasal spray"):
+            return ("nasal", f)
+        return ("other", f)
+
+    @staticmethod
+    def _extract_release_type(name: str, strength: str, dosage_form: str) -> str:
+        combined = f" {name} {strength} {dosage_form} ".lower()
+        modifiers = [
+            "sr", "er", "xr", "cr", "dr", "mr", "xl", "la", "pr",
+            "sustained", "extended", "controlled", "delayed", "retard", "modified"
+        ]
+        found = sorted({m for m in modifiers if re.search(rf"\b{m}\b", combined)})
+        return "+".join(found) if found else "immediate"
+
     @classmethod
     def get_generic_alternatives(cls, medicine_id: int) -> dict[str, Any]:
         """
-        Discovers equivalent lower-cost generic medications with matching active ingredient,
-        dosage form, and strength. Supports salt-agnostic bioequivalent matching.
+        Strict structured medicine equivalence matching engine.
+        Verifies:
+          1. Exact active ingredient(s) (including all combination ingredients)
+          2. Strength & concentration
+          3. Compatible dosage form & route of administration
+          4. Release characteristics (immediate vs extended/sustained/delayed)
+
+        Separates results into:
+          - Category A: Verified generic equivalents (`alternatives`)
+          - Category B: Other therapeutic alternatives (`therapeutic_alternatives`, never labelled generic)
+          - Category C: "No verified generic equivalent found." when Category A is empty
         """
         target = query_db("SELECT * FROM medicines WHERE id = ?", (medicine_id,), one=True)
         if not target:
-            return {"target": None, "alternatives": []}
+            return {
+                "target_medicine": None,
+                "has_alternatives": False,
+                "has_verified_generic": False,
+                "alternatives": [],
+                "therapeutic_alternatives": [],
+                "category_c_message": "Medicine not found.",
+            }
 
-        # Extract root active molecule tokens (stripping salt variations like Hydrochloride, Maleate, etc.)
-        target_tokens = normalize_substance_name(target["generic_name"])
-        primary_token = next(iter(sorted(target_tokens, key=len, reverse=True)), target["generic_name"].lower())
+        target_dict = dict(target)
+        target_ingredients = cls._parse_active_ingredients(target["generic_name"])
+        target_strength = cls._normalize_strength(target["strength"])
+        target_route, target_form_group = cls._dosage_form_group(target["dosage_form"])
+        target_release = cls._extract_release_type(target["name"], target["strength"], target["dosage_form"])
+        target_mrp = float(target["mrp"] or 0)
 
-        # Find medicines sharing the same base generic molecule and dosage_form
-        candidates = query_db("""
-            SELECT id, name, generic_name, strength, dosage_form, manufacturer, mrp, prescription_required
-            FROM medicines
-            WHERE (generic_name = ? OR LOWER(generic_name) LIKE ? OR LOWER(generic_name) LIKE ?)
-              AND dosage_form = ?
-              AND id != ?
-            ORDER BY mrp ASC
-        """, (target["generic_name"], f"{primary_token}%", f"%{primary_token}%", target["dosage_form"], target["id"]))
+        # Fetch live price & stock across pharmacies
+        inv_row = query_db("""
+            SELECT COALESCE(MIN(unit_price), ?) as best_price,
+                   COALESCE(MAX(stock_quantity), 0) as max_stock
+            FROM pharmacy_inventory
+            WHERE medicine_id = ? AND is_available = 1 AND stock_quantity > 0
+        """, (target_mrp, medicine_id), one=True)
+        target_effective_price = float(inv_row["best_price"]) if inv_row and inv_row["best_price"] is not None else target_mrp
 
-        alternatives = []
-        target_mrp = target["mrp"]
-        
-        for cand in candidates:
-            # Check strength equivalence
-            cand_mrp = cand["mrp"]
-            is_cheaper = cand_mrp < target_mrp
-            savings_pct = round(((target_mrp - cand_mrp) / target_mrp) * 100, 1) if is_cheaper and target_mrp > 0 else 0.0
-            savings_amount = round(target_mrp - cand_mrp, 2) if is_cheaper else 0.0
+        all_candidates = query_db("""
+            SELECT m.id, m.name, m.generic_name, m.strength, m.dosage_form, m.category,
+                   m.manufacturer, m.mrp, m.prescription_required,
+                   COALESCE(MIN(CASE WHEN pi.is_available = 1 AND pi.stock_quantity > 0 THEN pi.unit_price END), m.mrp) as unit_price,
+                   COALESCE(MAX(CASE WHEN pi.is_available = 1 THEN pi.stock_quantity ELSE 0 END), 0) as stock_quantity
+            FROM medicines m
+            LEFT JOIN pharmacy_inventory pi ON m.id = pi.medicine_id
+            WHERE m.id != ?
+            GROUP BY m.id
+            ORDER BY unit_price ASC, m.mrp ASC
+        """, (medicine_id,))
 
-            alternatives.append({
-                "id": cand["id"],
-                "name": cand["name"],
-                "generic_name": cand["generic_name"],
-                "strength": cand["strength"],
-                "dosage_form": cand["dosage_form"],
-                "manufacturer": cand["manufacturer"],
-                "price": cand_mrp,
-                "is_cheaper": is_cheaper,
-                "savings_pct": savings_pct,
-                "savings_amount": savings_amount,
-                "match_type": "Confirmed Bioequivalent Generic" if "generic" in cand["name"].lower() else "Therapeutic Alternative",
-                "rx_required": bool(cand["prescription_required"])
-            })
+        category_a: list[dict[str, Any]] = []
+        category_b: list[dict[str, Any]] = []
 
+        for cand in all_candidates:
+            cand_ingredients = cls._parse_active_ingredients(cand["generic_name"])
+            cand_strength = cls._normalize_strength(cand["strength"])
+            cand_route, cand_form_group = cls._dosage_form_group(cand["dosage_form"])
+            cand_release = cls._extract_release_type(cand["name"], cand["strength"], cand["dosage_form"])
+
+            cand_price = float(cand["unit_price"] if cand["unit_price"] is not None else cand["mrp"])
+            savings_amount = round(target_effective_price - cand_price, 2)
+            is_cheaper = savings_amount > 0.01
+            savings_pct = round((savings_amount / target_effective_price) * 100, 1) if is_cheaper and target_effective_price > 0 else 0.0
+
+            ingredients_match = bool(target_ingredients and cand_ingredients == target_ingredients)
+            strength_match = bool(target_strength and cand_strength == target_strength)
+            form_match = (target_route == cand_route and target_form_group == cand_form_group)
+            release_match = (target_release == cand_release)
+
+            if ingredients_match and strength_match and form_match and release_match:
+                category_a.append({
+                    "id": cand["id"],
+                    "name": cand["name"],
+                    "generic_name": cand["generic_name"],
+                    "active_ingredients": list(cand_ingredients),
+                    "strength": cand["strength"],
+                    "dosage_form": cand["dosage_form"],
+                    "route": cand_route,
+                    "release_type": cand_release,
+                    "manufacturer": cand["manufacturer"],
+                    "price": round(cand_price, 2),
+                    "mrp": round(float(cand["mrp"] or cand_price), 2),
+                    "stock_quantity": int(cand["stock_quantity"] or 0),
+                    "in_stock": int(cand["stock_quantity"] or 0) > 0,
+                    "is_cheaper": is_cheaper,
+                    "savings_pct": savings_pct,
+                    "savings_amount": savings_amount if is_cheaper else 0.0,
+                    "match_category": "A",
+                    "match_type": "Category A — Verified Generic Equivalent",
+                    "is_bioequivalent": True,
+                    "verification_status": "Verified Active Ingredient, Strength, Form & Release Match",
+                    "rx_required": bool(cand["prescription_required"]),
+                })
+            elif (
+                (cand["category"] == target["category"] or bool(set(target_ingredients) & set(cand_ingredients)))
+                and form_match
+                and len(category_b) < 5
+            ):
+                category_b.append({
+                    "id": cand["id"],
+                    "name": cand["name"],
+                    "generic_name": cand["generic_name"],
+                    "active_ingredients": list(cand_ingredients),
+                    "strength": cand["strength"],
+                    "dosage_form": cand["dosage_form"],
+                    "route": cand_route,
+                    "release_type": cand_release,
+                    "manufacturer": cand["manufacturer"],
+                    "price": round(cand_price, 2),
+                    "mrp": round(float(cand["mrp"] or cand_price), 2),
+                    "stock_quantity": int(cand["stock_quantity"] or 0),
+                    "in_stock": int(cand["stock_quantity"] or 0) > 0,
+                    "is_cheaper": is_cheaper,
+                    "savings_pct": savings_pct,
+                    "savings_amount": savings_amount if is_cheaper else 0.0,
+                    "match_category": "B",
+                    "match_type": "Category B — Other Therapeutic Alternative (Different Active Ingredient / Strength — Requires Professional Review)",
+                    "is_bioequivalent": False,
+                    "requires_professional_review": True,
+                    "rx_required": bool(cand["prescription_required"]),
+                })
+
+        has_verified = len(category_a) > 0
         return {
-            "target_medicine": dict(target),
-            "has_alternatives": len(alternatives) > 0,
-            "alternatives": alternatives
+            "target_medicine": {
+                **target_dict,
+                "effective_price": round(target_effective_price, 2),
+                "active_ingredients": list(target_ingredients),
+                "release_type": target_release,
+            },
+            "has_alternatives": has_verified,
+            "has_verified_generic": has_verified,
+            "alternatives": category_a,
+            "therapeutic_alternatives": category_b,
+            "category_c_message": None if has_verified else "No verified generic equivalent found.",
         }

@@ -96,6 +96,29 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [liveNotice, setLiveNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [financials, setFinancials] = useState<{
+    total_orders: number;
+    completed_orders: number;
+    current_orders: number;
+    gross_sales: number;
+    platform_commission: number;
+    net_earnings: number;
+    pending_payout: number;
+    approved_payout: number;
+    paid_payout: number;
+    payout_history: Array<{ id: number; payout_reference: string; amount: number; status: string; notes: string; created_at: string; paid_at?: string }>;
+  }>({
+    total_orders: 0,
+    completed_orders: 0,
+    current_orders: 0,
+    gross_sales: 0,
+    platform_commission: 0,
+    net_earnings: 0,
+    pending_payout: 0,
+    approved_payout: 0,
+    paid_payout: 0,
+    payout_history: [],
+  });
 
   useEffect(() => {
     if (!isAuthorizedPharmacy) {
@@ -115,12 +138,16 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
       if (!isAuthorizedPharmacy) return;
       if (showSpinner) setIsLoadingOrders(true);
       try {
-        const [ordRes, invRes] = await Promise.all([
+        const [ordRes, invRes, dashRes] = await Promise.all([
           api.pharmacy.getOrders(),
           api.pharmacy.getInventory(),
+          api.pharmacy.getDashboard().catch(() => null),
         ]);
         setOrders((ordRes.orders || []) as unknown as PharmacyOrderRecord[]);
         setInventory(invRes.inventory || []);
+        if (dashRes && dashRes.financials) {
+          setFinancials(dashRes.financials);
+        }
         setErrorMsg(null);
       } catch (e) {
         setErrorMsg(e instanceof Error ? e.message : "Failed to load pharmacy orders.");

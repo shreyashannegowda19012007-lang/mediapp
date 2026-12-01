@@ -838,3 +838,60 @@ def get_system_health():
         },
         "capabilities": Config.get_public_capabilities(),
     })
+
+
+@admin_bp.route("/financials", methods=["GET"])
+@login_required
+@roles_required("admin")
+def get_admin_financials():
+    """Returns database-derived DEMO / SIMULATED financial analytics and partner payout breakdowns."""
+    from app.services.financial_service import FinancialService
+    return jsonify({
+        "status": "success",
+        **FinancialService.get_admin_financials(),
+    })
+
+
+@admin_bp.route("/payouts/simulate", methods=["POST"])
+@login_required
+@roles_required("admin")
+def simulate_partner_payout():
+    """Admin-controlled simulated payout approval/disbursement for pharmacy or delivery partners."""
+    data = request.get_json() or {}
+    recipient_type = str(data.get("recipient_type", "")).lower().strip()
+    recipient_id = data.get("recipient_id")
+    action = str(data.get("action", "pay")).lower().strip()
+    notes = data.get("notes")
+    if not recipient_id:
+        return jsonify({"error": "recipient_id is required."}), 400
+    try:
+        from app.services.financial_service import FinancialService
+        result = FinancialService.simulate_payout(
+            recipient_type=recipient_type,
+            recipient_id=int(recipient_id),
+            admin_user_id=session["user_id"],
+            action=action,
+            notes=notes,
+        )
+        return jsonify({"status": "success", "payout": result})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Failed to simulate payout: {str(e)}"}), 500
+
+
+@admin_bp.route("/settings/financial", methods=["PUT"])
+@login_required
+@roles_required("admin")
+def update_financial_settings():
+    """Updates configurable DEMO commission % and delivery payout per order."""
+    data = request.get_json() or {}
+    try:
+        from app.services.financial_service import FinancialService
+        updated = FinancialService.update_settings(
+            commission_rate_pct=data.get("commission_rate_pct"),
+            delivery_payout_per_order=data.get("delivery_payout_per_order"),
+        )
+        return jsonify({"status": "success", "settings": updated})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400

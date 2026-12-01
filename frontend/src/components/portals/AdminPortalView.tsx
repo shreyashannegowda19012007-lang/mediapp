@@ -31,6 +31,57 @@ type AdminTab = "analytics" | "orders" | "pharmacies" | "delivery" | "audit";
 export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   const { user, login, logout } = useAuthStore();
   const isAdmin = !!user && user.role === "admin";
+  const [financials, setFinancials] = useState<{
+    settings: { commission_rate_pct: number; delivery_payout_per_order: number };
+    summary: {
+      customer_payments_received: number;
+      successful_payments_count: number;
+      failed_payments_count: number;
+      refunds_amount: number;
+      refunds_count: number;
+      gross_medicine_sales: number;
+      platform_commission_revenue: number;
+      pharmacy_net_earnings: number;
+      delivery_partner_earnings: number;
+      pending_payouts: number;
+      completed_payouts: number;
+    };
+    pharmacy_analytics: Array<{
+      recipient_type: string;
+      recipient_id: number;
+      name: string;
+      city: string;
+      total_orders: number;
+      gross_sales: number;
+      net_earnings: number;
+      pending_payout: number;
+      paid_payout: number;
+    }>;
+    delivery_analytics: Array<{
+      recipient_type: string;
+      recipient_id: number;
+      name: string;
+      email: string;
+      completed_deliveries: number;
+      total_earnings: number;
+      pending_payout: number;
+      paid_payout: number;
+    }>;
+    ledger_entries: Array<{
+      id: number;
+      entry_type: string;
+      order_id?: string;
+      payout_id?: number;
+      entity_type: string;
+      entity_id: number;
+      amount: number;
+      description: string;
+      created_at: string;
+    }>;
+  } | null>(null);
+  const [commRateInput, setCommRateInput] = useState("12.0");
+  const [delivPayoutInput, setDelivPayoutInput] = useState("30.0");
+  const [payoutFeedback, setPayoutFeedback] = useState<string | null>(null);
 
   // Admin credential login state (Single Admin, no Google login)
   const [loginUsername, setLoginUsername] = useState("");
@@ -95,12 +146,13 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
     if (!isAdmin) return;
     if (showSpinner) setIsRefreshing(true);
     try {
-      const [analyticsRes, pharmRes, delivRes, ordersRes, auditRes] = await Promise.all([
+      const [analyticsRes, pharmRes, delivRes, ordersRes, auditRes, finRes] = await Promise.all([
         api.admin.getAnalytics(timeframe),
         api.admin.getPharmacies(),
         api.admin.getDeliveryPartners(),
         api.admin.getOrders(),
         api.admin.getAuditLogs(),
+        api.admin.getFinancials().catch(() => null),
       ]);
       setMetrics(analyticsRes.metrics || {});
       setPharmacyPerformance(analyticsRes.pharmacy_performance || []);
@@ -111,6 +163,13 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
       setDeliveryPartners(delivRes.delivery_partners || []);
       setOrders(ordersRes.orders || []);
       setAuditLogs(auditRes.audit_logs || []);
+      if (finRes) {
+        setFinancials(finRes);
+        if (finRes.settings) {
+          setCommRateInput(String(finRes.settings.commission_rate_pct));
+          setDelivPayoutInput(String(finRes.settings.delivery_payout_per_order));
+        }
+      }
       setErrorMsg(null);
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : "Failed to load Admin analytics.");
@@ -118,6 +177,44 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
       setIsRefreshing(false);
     }
   }, [isAdmin, timeframe]);
+
+  const handleSimulatePayout = async (
+    recipientType: "pharmacy" | "delivery",
+    recipientId: number,
+    action: "approve" | "pay"
+  ) => {
+    setPayoutFeedback(null);
+    try {
+      const res = await api.admin.simulatePayout({
+        recipient_type: recipientType,
+        recipient_id: recipientId,
+        action,
+      });
+      setPayoutFeedback(
+        `Simulated ${action.toUpperCase()} completed: Ref ${String(res.payout?.payout_reference || "")} (₹${Number(res.payout?.amount || 0).toFixed(2)})`
+      );
+      await fetchAllAdminData(false);
+    } catch (err: unknown) {
+      setPayoutFeedback(err instanceof Error ? err.message : "Payout simulation failed.");
+    }
+  };
+
+  const handleSaveFinancialSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPayoutFeedback(null);
+    try {
+      const res = await api.admin.updateFinancialSettings({
+        commission_rate_pct: parseFloat(commRateInput),
+        delivery_payout_per_order: parseFloat(delivPayoutInput),
+      });
+      setPayoutFeedback(
+        `Saved DEMO settings: Commission ${res.settings.commission_rate_pct}% | Delivery Payout ₹${res.settings.delivery_payout_per_order}/order`
+      );
+      await fetchAllAdminData(false);
+    } catch (err: unknown) {
+      setPayoutFeedback(err instanceof Error ? err.message : "Failed to save financial settings.");
+    }
+  };
 
   useEffect(() => {
     if (isAdmin) {

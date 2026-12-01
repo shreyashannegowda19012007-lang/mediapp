@@ -28,6 +28,24 @@ def format_order_response(o, user_id=None, role=None):
                 d["delivery_address"] = str(parsed)
         except Exception:
             d["delivery_address"] = str(addr_raw).strip('"')
+    # Enrich with latest payment transaction metadata
+    try:
+        pay = query_db(
+            "SELECT transaction_reference, status, raw_response_json FROM payments WHERE order_id = ? ORDER BY id DESC LIMIT 1",
+            (d.get("id"),),
+            one=True,
+        )
+        if pay:
+            d["payment_transaction_id"] = pay["transaction_reference"]
+            raw_json = {}
+            try:
+                raw_json = json.loads(pay["raw_response_json"] or "{}")
+            except Exception:
+                pass
+            d["payment_method"] = raw_json.get("payment_method") or "DEMO_UPI"
+            d["refund_status"] = "refunded" if d.get("payment_status") == "refunded" else "none"
+    except Exception:
+        pass
     return d
 
 @order_bp.route("", methods=["POST"])

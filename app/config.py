@@ -45,7 +45,10 @@ class Config:
     RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
     
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
     TESSERACT_CMD = os.getenv("TESSERACT_CMD", "").strip()
+    DELIVERY_PAYOUT_PER_ORDER = os.getenv("DELIVERY_PAYOUT_PER_ORDER", "30").strip()
+    PLATFORM_COMMISSION_PCT = os.getenv("PLATFORM_COMMISSION_PCT", "12.0").strip()
 
     @classmethod
     def is_demo(cls) -> bool:

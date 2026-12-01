@@ -28,52 +28,124 @@ class OCRService:
         return "\n".join(text_content)
 
     @staticmethod
+    def _preprocess_image_to_temp(file_path: str) -> str | None:
+        """
+        Applies orientation correction, grayscale conversion, denoising,
+        CLAHE contrast enhancement, and deskewing into a temporary PNG file.
+        Never modifies the original uploaded prescription document.
+        """
+        import tempfile
+        try:
+            import cv2
+            import numpy as np
+            from PIL import Image, ImageOps
+
+            with Image.open(file_path) as pil_img:
+                pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+                img_np = np.array(pil_img)
+
+            # Convert RGB -> BGR for OpenCV
+            bgr = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
+            h, w = bgr.shape[:2]
+            if w < 1000:
+                scale = min(2.5, 1200.0 / max(1, w))
+                bgr = cv2.resize(bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC)
+
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            denoised = cv2.fastNlMeansDenoising(gray, h=10)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(denoised)
+
+            # Deskew using foreground pixel bounding box
+            coords = np.column_stack(np.where(enhanced < 180))
+            if len(coords) > 100:
+                angle = cv2.minAreaRect(coords)[-1]
+                if angle < -45:
+                    angle = -(90 + angle)
+                else:
+                    angle = -angle
+                if 0.5 < abs(angle) < 15.0:
+                    (eh, ew) = enhanced.shape[:2]
+                    center = (ew // 2, eh // 2)
+                    M = cv2.getRotationMatrix2D(center, angle, 1.0)
+                    enhanced = cv2.warpAffine(
+                        enhanced, M, (ew, eh),
+                        flags=cv2.INTER_CUBIC,
+                        borderMode=cv2.BORDER_REPLICATE
+                    )
+
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                tmp_path = tmp.name
+            cv2.imwrite(tmp_path, enhanced)
+            return tmp_path
+        except Exception:
+            return None
+
+    @staticmethod
     def extract_text_from_image(file_path: str) -> tuple[str, str]:
         """
-        Attempts OCR on an image file using available engines.
+        Attempts OCR on an image file using OpenCV preprocessing + RapidOCR,
+        CRNN ONNX handwriting fallback, and Tesseract OCR.
         Returns (extracted_text, provider_name)
         """
-        # Tier 1: RapidOCR Neural Engine (ONNX Runtime, runs natively on CPU)
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-            ocr = RapidOCR()
-            results, _ = ocr(file_path)
-            if results:
-                lines = [item[1] for item in results if len(item) > 1 and item[1]]
-                text = "\n".join(lines).strip()
-                if text:
-                    return text, "rapidocr_onnx"
-        except Exception:
-            pass
+        preprocessed_path = OCRService._preprocess_image_to_temp(file_path)
+        candidate_paths = [p for p in [preprocessed_path, file_path] if p]
 
-        # Tier 2: MediApp Custom Character-Level CRNN Neural OCR (ONNX Runtime)
         try:
-            crnn_predictor = CRNNOnnxPredictor()
-            if crnn_predictor.is_available:
-                crnn_text, crnn_conf = crnn_predictor.predict_document(file_path)
-                if crnn_text and len(crnn_text) >= 2:
-                    return crnn_text, "crnn_onnx"
-        except Exception:
-            pass
+            # Tier 1: RapidOCR Neural Engine (ONNX Runtime, runs natively on CPU)
+            best_text = ""
+            best_provider = ""
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                ocr = RapidOCR()
+                for cpath in candidate_paths:
+                    results, _ = ocr(cpath)
+                    if results:
+                        lines = [item[1] for item in results if len(item) > 1 and item[1]]
+                        text = "\n".join(lines).strip()
+                        if len(text) > len(best_text):
+                            best_text = text
+                            best_provider = "rapidocr_onnx"
+                if best_text:
+                    return best_text, best_provider
+            except Exception:
+                pass
 
-        # Tier 3: Tesseract if configured or available
-        tesseract_cmd = Config.TESSERACT_CMD
-        if tesseract_cmd:
-            import pytesseract
-            pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-            
-        try:
-            import pytesseract
-            from PIL import Image
-            img = Image.open(file_path)
-            text = pytesseract.image_to_string(img)
-            if text and text.strip():
-                return text.strip(), "tesseract"
-        except Exception:
-            pass
+            # Tier 2: MediApp Custom Character-Level CRNN Neural OCR (ONNX Runtime handwriting fallback)
+            try:
+                crnn_predictor = CRNNOnnxPredictor()
+                if crnn_predictor.is_available:
+                    for cpath in candidate_paths:
+                        crnn_text, crnn_conf = crnn_predictor.predict_document(cpath)
+                        if crnn_text and len(crnn_text) >= 2:
+                            return crnn_text, "crnn_onnx"
+            except Exception:
+                pass
 
-        # Tier 3: Read binary metadata / fallback
-        return "", "unprocessed"
+            # Tier 3: Tesseract if configured or available
+            tesseract_cmd = Config.TESSERACT_CMD
+            if tesseract_cmd:
+                import pytesseract
+                pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+            try:
+                import pytesseract
+                from PIL import Image
+                for cpath in candidate_paths:
+                    with Image.open(cpath) as img:
+                        text = pytesseract.image_to_string(img)
+                    if text and text.strip():
+                        return text.strip(), "tesseract"
+            except Exception:
+                pass
+
+            return "", "unprocessed"
+        finally:
+            if preprocessed_path and os.path.exists(preprocessed_path):
+                try:
+                    os.remove(preprocessed_path)
+                except Exception:
+                    pass
 
     @classmethod
     def parse_prescription_entities(cls, text: str) -> dict[str, Any]:
@@ -178,12 +250,123 @@ class OCRService:
 
         confidence = min(0.98, round(confidence, 2))
 
+        # 3. Build structured prescription items with extracted fields (never invent missing fields)
+        structured_items: list[dict[str, Any]] = []
+        med_by_clean_name: dict[str, dict[str, Any]] = {}
+        for med in known_meds:
+            cn = re.sub(r"\s*\(Strip of \d+ Tablets\)", "", med["name"]).strip().lower()
+            if cn not in med_by_clean_name:
+                med_by_clean_name[cn] = dict(med)
+
+        freq_pattern = re.compile(
+            r"\b(OD|BD|BID|TDS|TID|QID|HS|SOS|PRN|STAT|once\s+daily|twice\s+daily|thrice\s+daily|"
+            r"1\s*-\s*0\s*-\s*1|1\s*-\s*1\s*-\s*1|1\s*-\s*0\s*-\s*0|0\s*-\s*0\s*-\s*1|0\s*-\s*1\s*-\s*0)\b",
+            re.IGNORECASE,
+        )
+        dur_pattern = re.compile(r"\b(?:x|for)?\s*(\d+\s*(?:days?|weeks?|wks?|months?|mos?))\b", re.IGNORECASE)
+        qty_pattern = re.compile(r"\b(\d+\s*(?:tabs?|tablets?|caps?|capsules?|strips?|bottles?|ml|vials?|sachets?))\b", re.IGNORECASE)
+        strength_pattern = re.compile(r"\b(\d+(?:\.\d+)?\s*(?:mg|ml|mcg|gm|g|iu|units?)(?:/\d*\s*ml)?)\b", re.IGNORECASE)
+        form_pattern = re.compile(r"\b(Tab(?:let)?s?|Cap(?:sule)?s?|Syr(?:up)?|Susp(?:ension)?|Inj(?:ection)?|Cream|Ointment|Gel|Drops?)\b", re.IGNORECASE)
+
+        seen_struct_names: set[str] = set()
+        for med_label in detected_medicines:
+            key = med_label.lower()
+            if key in seen_struct_names:
+                continue
+            seen_struct_names.add(key)
+
+            matched_med = med_by_clean_name.get(key)
+            if not matched_med:
+                for fm in matched_formulations:
+                    fm_clean = re.sub(r"\s*\(Strip of \d+ Tablets\)", "", fm.get("name", "")).strip().lower()
+                    if fm_clean == key:
+                        matched_med = fm
+                        break
+
+            # Find source line in prescription text
+            source_line = ""
+            search_tok = med_label.split()[0]
+            for line in body_lines:
+                if re.search(rf"\b{re.escape(search_tok)}\b", line, re.IGNORECASE):
+                    source_line = line.strip()
+                    break
+
+            ext_strength = None
+            ext_form = None
+            ext_freq = None
+            ext_dur = None
+            ext_qty = None
+
+            if source_line:
+                sm = strength_pattern.search(source_line)
+                if sm:
+                    ext_strength = sm.group(1).strip()
+                fm_m = form_pattern.search(source_line)
+                if fm_m:
+                    ext_form = fm_m.group(1).strip()
+                fq_m = freq_pattern.search(source_line)
+                if fq_m:
+                    ext_freq = fq_m.group(1).strip()
+                du_m = dur_pattern.search(source_line)
+                if du_m:
+                    ext_dur = du_m.group(1).strip()
+                qt_m = qty_pattern.search(source_line)
+                if qt_m:
+                    ext_qty = qt_m.group(1).strip()
+
+            if not ext_strength and matched_med and matched_med.get("strength"):
+                ext_strength = matched_med["strength"]
+            if not ext_form and matched_med and matched_med.get("dosage_form"):
+                ext_form = matched_med["dosage_form"]
+
+            uncertain_fields: list[str] = []
+            if not ext_strength:
+                uncertain_fields.append("strength")
+            if not ext_form:
+                uncertain_fields.append("dosage_form")
+            if not ext_freq:
+                uncertain_fields.append("frequency")
+            if not ext_dur:
+                uncertain_fields.append("duration")
+            if not ext_qty:
+                uncertain_fields.append("quantity")
+
+            item_conf = confidence if matched_med else round(max(0.3, confidence - 0.35), 2)
+            verification_status = (
+                "verified_match"
+                if (matched_med is not None and item_conf >= 0.65)
+                else "uncertain_requires_verification"
+            )
+
+            structured_items.append({
+                "extracted_medicine_name": med_label,
+                "matched_medicine": {
+                    "id": matched_med["id"],
+                    "name": matched_med["name"],
+                    "generic_name": matched_med.get("generic_name", ""),
+                    "strength": matched_med.get("strength", ""),
+                    "dosage_form": matched_med.get("dosage_form", ""),
+                    "mrp": matched_med.get("mrp", 0),
+                    "prescription_required": matched_med.get("prescription_required", 1),
+                } if matched_med else None,
+                "strength": ext_strength or "Unknown (requires verification)",
+                "dosage_form": ext_form or "Unknown (requires verification)",
+                "dosage_instructions": source_line or "Not clearly detected",
+                "frequency": ext_freq or "Unknown (requires verification)",
+                "duration": ext_dur or "Unknown (requires verification)",
+                "quantity": ext_qty or "Unknown (requires verification)",
+                "confidence": item_conf,
+                "verification_status": verification_status,
+                "uncertain_fields": uncertain_fields,
+            })
+
         return {
             "doctor_name": doctor_name or "Not clearly detected",
             "patient_name": patient_name or "Not clearly detected",
             "prescription_date": prescription_date or "Not clearly detected",
             "extracted_medicines": detected_medicines,
             "matched_formulations": matched_formulations,
+            "structured_items": structured_items,
             "confidence": confidence
         }
 
