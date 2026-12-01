@@ -453,14 +453,36 @@ class FinancialService:
         settings = cls.get_settings()
         pay_agg = query_db(
             """
-            SELECT COALESCE(SUM(CASE WHEN status = 'success' THEN amount ELSE 0 END), 0) as successful_payments_amount,
+            SELECT COUNT(*) as total_attempts,
+                   COALESCE(SUM(CASE WHEN status = 'success' THEN amount ELSE 0 END), 0) as successful_payments_amount,
                    COUNT(CASE WHEN status = 'success' THEN 1 END) as successful_payments_count,
-                   COUNT(CASE WHEN status = 'failed' THEN 1 END) as failed_payments_count,
+                   COUNT(CASE WHEN status = 'failed' AND COALESCE(raw_response_json, '') NOT LIKE '%"cancelled": true%' THEN 1 END) as failed_payments_count,
+                   COUNT(CASE WHEN status = 'failed' AND COALESCE(raw_response_json, '') LIKE '%"cancelled": true%' THEN 1 END) as cancelled_payments_count,
                    COALESCE(SUM(CASE WHEN status = 'refunded' THEN amount ELSE 0 END), 0) as refunds_amount,
                    COUNT(CASE WHEN status = 'refunded' THEN 1 END) as refunds_count
             FROM payments
             """,
             one=True,
+        )
+        method_rows = query_db(
+            """
+            SELECT COALESCE(payment_method, 'UPI') as method,
+                   COUNT(*) as count,
+                   COALESCE(SUM(CASE WHEN status = 'success' THEN amount ELSE 0 END), 0) as success_amount
+            FROM payments
+            GROUP BY COALESCE(payment_method, 'UPI')
+            """
+        )
+        recent_txns = query_db(
+            """
+            SELECT p.id, p.order_id, p.amount, p.currency, p.payment_method, p.status,
+                   p.transaction_reference, p.raw_response_json, p.created_at,
+                   u.full_name as customer_name, u.email as customer_email, o.order_status
+            FROM payments p
+            JOIN orders o ON p.order_id = o.id
+            JOIN users u ON o.customer_id = u.id
+            ORDER BY p.id DESC LIMIT 30
+            """
         )
         pe_agg = query_db(
             """
@@ -526,9 +548,11 @@ class FinancialService:
             "label": "DEMO / SIMULATED FINANCIALS",
             "settings": settings,
             "summary": {
+                "total_payment_attempts": int(pay_agg["total_attempts"] or 0) if pay_agg else 0,
                 "customer_payments_received": round(float(pay_agg["successful_payments_amount"] or 0), 2) if pay_agg else 0.0,
                 "successful_payments_count": int(pay_agg["successful_payments_count"] or 0) if pay_agg else 0,
                 "failed_payments_count": int(pay_agg["failed_payments_count"] or 0) if pay_agg else 0,
+                "cancelled_payments_count": int(pay_agg["cancelled_payments_count"] or 0) if pay_agg else 0,
                 "refunds_amount": round(float(pay_agg["refunds_amount"] or 0), 2) if pay_agg else 0.0,
                 "refunds_count": int(pay_agg["refunds_count"] or 0) if pay_agg else 0,
                 "gross_medicine_sales": from_paise(pe_agg["gross_paise"] if pe_agg else 0),
@@ -538,6 +562,29 @@ class FinancialService:
                 "pending_payouts": pending_payouts_total,
                 "completed_payouts": completed_payouts_total,
             },
+            "payment_method_breakdown": [
+                {
+                    "method": m["method"],
+                    "count": int(m["count"] or 0),
+                    "success_amount": round(float(m["success_amount"] or 0), 2),
+                }
+                for m in method_rows
+            ],
+            "transactions": [
+                {
+                    "id": t["id"],
+                    "order_id": t["order_id"],
+                    "customer_name": t["customer_name"],
+                    "customer_email": t["customer_email"],
+                    "order_status": t["order_status"],
+                    "payment_method": t["payment_method"] or "UPI",
+                    "amount": round(float(t["amount"] or 0), 2),
+                    "status": "cancelled" if (t["status"] == "failed" and '"cancelled": true' in (t["raw_response_json"] or "")) else t["status"],
+                    "transaction_reference": t["transaction_reference"],
+                    "created_at": t["created_at"],
+                }
+                for t in recent_txns
+            ],
             "pharmacy_analytics": [
                 {
                     "recipient_type": "pharmacy",

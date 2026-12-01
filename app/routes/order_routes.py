@@ -74,6 +74,7 @@ def create_order():
 
     prescription_id = data.get("prescription_id")
     delivery_notes = data.get("delivery_notes")
+    payment_method = str(data.get("payment_method") or "COD").upper().strip()
 
     # Support items supplied directly or retrieved from user's current cart
     raw_items = data.get("items") or data.get("cart_items")
@@ -116,7 +117,8 @@ def create_order():
             items=[dict(ci) for ci in cart_items],
             delivery_address=delivery_address,
             prescription_id=prescription_id,
-            delivery_notes=delivery_notes
+            delivery_notes=delivery_notes,
+            payment_method=payment_method,
         )
 
         # Clear cart upon successful order placement if cart was used

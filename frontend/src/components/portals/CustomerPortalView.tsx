@@ -19,7 +19,10 @@ import {
   ChevronRight,
   ShieldCheck,
   Pill,
-  RotateCcw
+  RotateCcw,
+  Receipt,
+  Printer,
+  X
 } from "lucide-react";
 import { api, Medicine, GenericAlternative, StructuredPrescriptionItem, Order } from "@/lib/api";
 import { useAuthStore } from "@/store/useAuthStore";
@@ -57,14 +60,42 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
 
   const [activeTab, setActiveTab] = useState<"search" | "scanner" | "ailment" | "orders">("search");
   const [customerOrders, setCustomerOrders] = useState<Array<Order & { payment_transaction_id?: string; payment_method?: string; refund_status?: string }>>([]);
+  const [customerTransactions, setCustomerTransactions] = useState<Array<{
+    id: number;
+    order_id: string;
+    amount: number;
+    currency: string;
+    payment_method: string;
+    status: string;
+    display_status: string;
+    transaction_reference: string;
+    order_status: string;
+    order_payment_status: string;
+    failure_reason?: string;
+    disclosure: string;
+    created_at: string;
+  }>>([]);
+  const [selectedReceipt, setSelectedReceipt] = useState<{
+    order_id: string;
+    amount: number;
+    payment_method: string;
+    display_status: string;
+    transaction_reference: string;
+    created_at: string;
+    disclosure: string;
+  } | null>(null);
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
 
   const loadCustomerOrders = async () => {
     if (!isAuthenticated) return;
     setIsLoadingOrders(true);
     try {
-      const res = await api.orders.list();
+      const [res, txRes] = await Promise.all([
+        api.orders.list(),
+        api.payments.myTransactions().catch(() => ({ status: "ok", transactions: [] })),
+      ]);
       setCustomerOrders((res.orders || []) as Array<Order & { payment_transaction_id?: string; payment_method?: string; refund_status?: string }>);
+      setCustomerTransactions(txRes.transactions || []);
     } catch {
       // Keep existing
     } finally {
@@ -1303,6 +1334,126 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                       )}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Customer Simulated Payment History */}
+              {isAuthenticated && customerTransactions.length > 0 && (
+                <div className="pt-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h4 className="text-sm font-bold text-white flex items-center gap-1.5">
+                        <Receipt className="h-4 w-4 text-cyan-400" />
+                        <span>MediApp Pay — Payment History</span>
+                      </h4>
+                      <p className="text-[11px] text-slate-400">
+                        SIMULATED PAYMENT — NO REAL MONEY WILL BE CHARGED.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="space-y-2">
+                    {customerTransactions.map((tx) => (
+                      <div key={tx.id} className="p-3.5 rounded-xl bg-[#0e1626] border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono font-bold text-white">{tx.transaction_reference}</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              tx.status === "success"
+                                ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                                : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                            }`}>
+                              {tx.display_status}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Order: <span className="font-mono text-slate-200">{tx.order_id}</span> · Method: <span className="text-sky-300 font-semibold">{tx.payment_method}</span> · {new Date(tx.created_at).toLocaleString()}
+                          </div>
+                          {tx.failure_reason && (
+                            <div className="text-[11px] text-rose-400">{tx.failure_reason}</div>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="font-bold text-white text-sm">₹{Number(tx.amount || 0).toFixed(2)}</span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedReceipt(tx)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                          >
+                            <Receipt className="h-3.5 w-3.5 text-cyan-400" />
+                            <span>Receipt</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Printable Simulated Receipt Modal */}
+              {selectedReceipt && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-4">
+                  <div className="w-full max-w-md rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-2xl p-6 space-y-4">
+                    <div className="flex items-start justify-between border-b border-slate-200 pb-3">
+                      <div>
+                        <h4 className="text-base font-extrabold text-slate-900">MediApp Pay — Simulated Receipt</h4>
+                        <p className="text-[11px] text-slate-500">Digital Healthcare Transaction Record</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedReceipt(null)}
+                        aria-label="Close receipt"
+                        className="p-1 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-900 text-center">
+                      SIMULATED PAYMENT — NO REAL MONEY CHARGED. NOT A REAL BANK OR TAX INVOICE.
+                    </div>
+                    <div className="space-y-2 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Transaction Reference</span>
+                        <span className="font-mono font-bold">{selectedReceipt.transaction_reference}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Order ID</span>
+                        <span className="font-mono font-semibold">{selectedReceipt.order_id}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Payment Method</span>
+                        <span className="font-semibold">{selectedReceipt.payment_method}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Status</span>
+                        <span className="font-bold uppercase">{selectedReceipt.display_status}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">Timestamp</span>
+                        <span>{new Date(selectedReceipt.created_at).toLocaleString()}</span>
+                      </div>
+                      <div className="flex justify-between pt-2 border-t border-slate-200 text-sm font-extrabold">
+                        <span>Total Paid (Simulated)</span>
+                        <span>₹{Number(selectedReceipt.amount || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+                    <div className="flex gap-2 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        <Printer className="h-3.5 w-3.5" />
+                        <span>Print Receipt</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedReceipt(null)}
+                        className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-semibold cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

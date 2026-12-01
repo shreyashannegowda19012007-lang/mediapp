@@ -133,6 +133,7 @@ class OrderService:
         delivery_address: Mapping[str, Any],
         prescription_id: int | None = None,
         delivery_notes: str | None = None,
+        payment_method: str = "COD",
         conn: sqlite3.Connection = None
     ) -> Mapping[str, Any]:
         """
@@ -219,13 +220,17 @@ class OrderService:
             initial_status = "AWAITING_PRESCRIPTION" if (rx_required_found and rx_check["status"] != "verified") else "PLACED"
             delivery_otp = f"{secrets.randbelow(900000) + 100000}"
             
+            clean_pm = str(payment_method or "COD").upper().strip()
+            if clean_pm not in ("COD", "UPI", "CARD", "NET_BANKING"):
+                clean_pm = "COD"
+
             cur = managed_conn.cursor()
             cur.execute("""
                 INSERT INTO orders (
                     id, customer_id, pharmacy_id, prescription_id, delivery_address_json,
                     subtotal, tax, delivery_fee, discount, total_amount, currency,
-                    payment_status, order_status, delivery_notes, delivery_otp, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', 'pending', ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    payment_method, payment_status, order_status, delivery_notes, delivery_otp, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INR', ?, 'pending', ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             """, (
                 order_id,
                 customer_id,
@@ -237,6 +242,7 @@ class OrderService:
                 totals["delivery_fee"],
                 totals["discount"],
                 totals["total"],
+                clean_pm,
                 initial_status,
                 delivery_notes,
                 delivery_otp

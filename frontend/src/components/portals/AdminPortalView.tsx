@@ -43,9 +43,11 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   const [financials, setFinancials] = useState<{
     settings: { commission_rate_pct: number; delivery_payout_per_order: number };
     summary: {
+      total_payment_attempts?: number;
       customer_payments_received: number;
       successful_payments_count: number;
       failed_payments_count: number;
+      cancelled_payments_count?: number;
       refunds_amount: number;
       refunds_count: number;
       gross_medicine_sales: number;
@@ -55,6 +57,19 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
       pending_payouts: number;
       completed_payouts: number;
     };
+    payment_method_breakdown?: Array<{ method: string; count: number; success_amount: number }>;
+    transactions?: Array<{
+      id: number;
+      order_id: string;
+      customer_name: string;
+      customer_email: string;
+      order_status: string;
+      payment_method: string;
+      amount: number;
+      status: string;
+      transaction_reference: string;
+      created_at: string;
+    }>;
     pharmacy_analytics: Array<{
       recipient_type: string;
       recipient_id: number;
@@ -402,7 +417,9 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
                 <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                   <span className="text-[10px] uppercase text-slate-400 block">Payments Received</span>
                   <span className="text-base font-bold text-emerald-400">₹{financials.summary.customer_payments_received.toFixed(2)}</span>
-                  <span className="text-[10px] text-slate-500 block">{financials.summary.successful_payments_count} ok / {financials.summary.failed_payments_count} fail</span>
+                  <span className="text-[10px] text-slate-500 block">
+                    {financials.summary.total_payment_attempts ?? (financials.summary.successful_payments_count + financials.summary.failed_payments_count)} attempts · {financials.summary.successful_payments_count} ok / {financials.summary.failed_payments_count} fail / {financials.summary.cancelled_payments_count ?? 0} cancel
+                  </span>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
                   <span className="text-[10px] uppercase text-slate-400 block">Gross Medicine Sales</span>
@@ -516,6 +533,69 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
                 ))}
               </div>
             </div>
+            {/* Payment Method Breakdown */}
+            {financials.payment_method_breakdown && financials.payment_method_breakdown.length > 0 && (
+              <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-2.5 text-xs">
+                <div className="font-bold text-white text-sm">Payment Method Breakdown (Simulated)</div>
+                <div className="flex flex-wrap gap-2">
+                  {financials.payment_method_breakdown.map((pm) => (
+                    <div key={pm.method} className="px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 flex items-center gap-3">
+                      <span className="font-semibold text-sky-400">{pm.method}</span>
+                      <span className="text-slate-400">{pm.count} txns</span>
+                      <span className="font-mono font-bold text-emerald-400">₹{Number(pm.success_amount || 0).toFixed(2)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Simulated Payment Transactions Table */}
+            {financials.transactions && financials.transactions.length > 0 && (
+              <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="font-bold text-white text-sm">Simulated Payment Transactions</div>
+                  <span className="text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                    SIMULATED PAYMENT — NO REAL MONEY
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-800 text-[10px] uppercase text-slate-400">
+                        <th className="py-2 pr-3">Txn Ref</th>
+                        <th className="py-2 pr-3">Order ID</th>
+                        <th className="py-2 pr-3">Customer</th>
+                        <th className="py-2 pr-3">Method</th>
+                        <th className="py-2 pr-3">Amount</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2">Timestamp</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {financials.transactions.slice(0, 25).map((tx) => (
+                        <tr key={tx.id} className="hover:bg-slate-900/50">
+                          <td className="py-2 pr-3 font-mono text-white font-semibold">{tx.transaction_reference}</td>
+                          <td className="py-2 pr-3 font-mono text-slate-300">{tx.order_id}</td>
+                          <td className="py-2 pr-3 text-slate-300">{tx.customer_name || tx.customer_email}</td>
+                          <td className="py-2 pr-3 text-sky-400 font-semibold">{tx.payment_method}</td>
+                          <td className="py-2 pr-3 font-mono font-bold text-white">₹{Number(tx.amount || 0).toFixed(2)}</td>
+                          <td className="py-2 pr-3">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                              tx.status === "success"
+                                ? "bg-emerald-500/15 text-emerald-400 border border-emerald-500/30"
+                                : "bg-rose-500/15 text-rose-400 border border-rose-500/30"
+                            }`}>
+                              {tx.status}
+                            </span>
+                          </td>
+                          <td className="py-2 text-slate-400 text-[11px]">{new Date(tx.created_at).toLocaleString()}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

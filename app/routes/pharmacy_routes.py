@@ -38,11 +38,11 @@ def get_dashboard_metrics():
     if not pharmacy:
         return jsonify({"error": "Pharmacy record not found."}), 404
 
-    # Order counts by status
+    # Order counts by status (exclude unpaid prepaid orders)
     status_counts = query_db("""
         SELECT order_status, COUNT(*) as count
         FROM orders
-        WHERE pharmacy_id = ?
+        WHERE pharmacy_id = ? AND (COALESCE(payment_method, 'COD') = 'COD' OR payment_status = 'paid')
         GROUP BY order_status
     """, (pharmacy_id,))
     status_map = {r["order_status"]: r["count"] for r in status_counts}
@@ -62,12 +62,14 @@ def get_dashboard_metrics():
         WHERE pharmacy_id = ? AND stock_quantity <= low_stock_threshold
     """, (pharmacy_id,), one=True)
 
-    # Active pending queue
+    # Active pending queue (only COD or paid prepaid orders)
     pending_orders = query_db("""
         SELECT o.*, u.full_name as customer_name, u.phone as customer_phone
         FROM orders o
         JOIN users u ON o.customer_id = u.id
-        WHERE o.pharmacy_id = ? AND o.order_status IN ('PLACED', 'AWAITING_PRESCRIPTION', 'PRESCRIPTION_VERIFIED', 'ACCEPTED', 'PREPARING')
+        WHERE o.pharmacy_id = ?
+          AND (COALESCE(o.payment_method, 'COD') = 'COD' OR o.payment_status = 'paid')
+          AND o.order_status IN ('PLACED', 'AWAITING_PRESCRIPTION', 'PRESCRIPTION_VERIFIED', 'ACCEPTED', 'PREPARING')
         ORDER BY o.created_at DESC
         LIMIT 10
     """, (pharmacy_id,))
@@ -120,29 +122,30 @@ def list_pharmacy_orders():
         return jsonify({"error": str(e)}), 403
 
     status_filter = request.args.get("status")
+    paid_gate = "(COALESCE(o.payment_method, 'COD') = 'COD' OR o.payment_status = 'paid')"
     # If called via /orders/pending, default to active non-final orders if no status filter provided
     if not status_filter and request.path.endswith("/pending"):
-        orders = query_db("""
+        orders = query_db(f"""
             SELECT o.*, u.full_name as customer_name, u.phone as customer_phone
             FROM orders o
             JOIN users u ON o.customer_id = u.id
-            WHERE o.pharmacy_id = ? AND o.order_status IN ('PLACED', 'AWAITING_PRESCRIPTION', 'PRESCRIPTION_VERIFIED', 'ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP')
+            WHERE o.pharmacy_id = ? AND {paid_gate} AND o.order_status IN ('PLACED', 'AWAITING_PRESCRIPTION', 'PRESCRIPTION_VERIFIED', 'ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP')
             ORDER BY o.created_at DESC
         """, (pharmacy_id,))
     elif status_filter:
-        orders = query_db("""
+        orders = query_db(f"""
             SELECT o.*, u.full_name as customer_name, u.phone as customer_phone
             FROM orders o
             JOIN users u ON o.customer_id = u.id
-            WHERE o.pharmacy_id = ? AND o.order_status = ?
+            WHERE o.pharmacy_id = ? AND {paid_gate} AND o.order_status = ?
             ORDER BY o.created_at DESC
         """, (pharmacy_id, status_filter))
     else:
-        orders = query_db("""
+        orders = query_db(f"""
             SELECT o.*, u.full_name as customer_name, u.phone as customer_phone
             FROM orders o
             JOIN users u ON o.customer_id = u.id
-            WHERE o.pharmacy_id = ?
+            WHERE o.pharmacy_id = ? AND {paid_gate}
             ORDER BY o.created_at DESC
         """, (pharmacy_id,))
 
@@ -158,11 +161,13 @@ def pack_order(order_id: str):
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
 
-    order = query_db("SELECT pharmacy_id, order_status FROM orders WHERE id = ?", (order_id,), one=True)
+    order = query_db("SELECT pharmacy_id, order_status, payment_method, payment_status FROM orders WHERE id = ?", (order_id,), one=True)
     if not order:
         return jsonify({"error": f"Order '{order_id}' not found."}), 404
     if session.get("role") != "admin" and order["pharmacy_id"] != pharmacy_id:
         return jsonify({"error": "Access denied. Order belongs to another pharmacy store."}), 403
+    if (order["payment_method"] or "COD") != "COD" and order["payment_status"] != "paid":
+        return jsonify({"error": "Prepaid order has not been paid yet and cannot be processed."}), 400
 
     curr = order["order_status"]
     # Determine target status based on state machine
@@ -198,11 +203,13 @@ def dispatch_order(order_id: str):
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
 
-    order = query_db("SELECT pharmacy_id, order_status FROM orders WHERE id = ?", (order_id,), one=True)
+    order = query_db("SELECT pharmacy_id, order_status, payment_method, payment_status FROM orders WHERE id = ?", (order_id,), one=True)
     if not order:
         return jsonify({"error": f"Order '{order_id}' not found."}), 404
     if session.get("role") != "admin" and order["pharmacy_id"] != pharmacy_id:
         return jsonify({"error": "Access denied. Order belongs to another pharmacy store."}), 403
+    if (order["payment_method"] or "COD") != "COD" and order["payment_status"] != "paid":
+        return jsonify({"error": "Prepaid order has not been paid yet and cannot be processed."}), 400
 
     data = request.get_json() or {}
     batch = data.get("cold_chain_batch", "CC-2026-N8")
