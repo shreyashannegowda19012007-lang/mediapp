@@ -5,6 +5,8 @@ and structured evidence-based clinical medication plans with live dispensary sto
 """
 import os
 import re
+import time
+import random
 import uuid
 from collections import OrderedDict
 from typing import Mapping, Any
@@ -573,8 +575,8 @@ class AIService:
         combined_user_text = " ".join([m["text"] for m in conv_history if m["role"] == "user"] + [clean_query])
         backend_context, otc_recs, ddi_result = cls._build_backend_context(combined_user_text)
 
-        # 4. Call official Google GenAI SDK with multi-turn context and timeout
-        model_name = (Config.GEMINI_MODEL or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
+        # 4. Call official Google GenAI SDK with multi-turn context, timeout, and bounded retry on 503/429
+        model_name = (Config.GEMINI_MODEL or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         try:
             from google import genai
             from google.genai import types
@@ -600,15 +602,29 @@ class AIService:
             )
 
             full_system_instruction = f"{SYSTEM_PROMPT}\n\n{backend_context}"
-            response = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=full_system_instruction,
-                    temperature=0.25,
-                    max_output_tokens=1024,
-                ),
-            )
+            max_attempts = 3
+            response = None
+            for attempt in range(max_attempts):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            system_instruction=full_system_instruction,
+                            temperature=0.25,
+                            max_output_tokens=1024,
+                        ),
+                    )
+                    break
+                except Exception as req_exc:
+                    err_str = str(req_exc).lower()
+                    is_permanent = any(code in err_str for code in ("400", "401", "403", "404", "invalid_argument", "api_key_invalid", "not_found", "permission_denied"))
+                    is_transient = ("503" in err_str or "unavailable" in err_str or "429" in err_str or "resource_exhausted" in err_str)
+                    if is_permanent or not is_transient or attempt == max_attempts - 1:
+                        raise
+                    delay = (0.6 * (2 ** attempt)) + random.uniform(0.05, 0.35)
+                    time.sleep(delay)
+
             text = (getattr(response, "text", None) or "").strip()
             if not text:
                 raise RuntimeError("Gemini API returned an empty response.")
@@ -625,6 +641,8 @@ class AIService:
                     "Gemini API authentication failed: the configured GEMINI_API_KEY was rejected by Google AI. "
                     "Please paste a valid Gemini API key into .env."
                 )
+            if "429" in lower_err or "resource_exhausted" in lower_err:
+                raise RuntimeError("Gemini API rate limit reached (429). Please retry in a moment.")
             if "timeout" in lower_err or "timed out" in lower_err or "deadline" in lower_err:
                 raise RuntimeError("Gemini API request timed out. Please try again.")
             raise RuntimeError(f"Gemini AI service error: {err_msg}")
@@ -643,6 +661,19 @@ class AIService:
             or m["generic_name"].split()[0].lower() in text_lower
         ]
 
+        recommended_skus = [
+            {
+                "id": m["id"],
+                "name": m["name"],
+                "strength": m.get("strength") or "",
+                "dosage_form": m.get("dosage_form") or "Tablet",
+                "price": float(m.get("unit_price") or m.get("mrp") or 0),
+                "stock": int(m.get("stock_quantity") or 0),
+            }
+            for m in surfaced_meds
+            if not m.get("prescription_required") and m.get("in_stock") and (m.get("stock_quantity") or 0) > 0
+        ]
+
         return {
             "source": "gemini_api",
             "model": model_name,
@@ -654,6 +685,7 @@ class AIService:
             "emergency_message": None,
             "response": text,
             "recommended_medicines": surfaced_meds,
+            "recommended_skus": recommended_skus,
             "ddi_warnings": ddi_result.get("interactions", []) if surfaced_meds else [],
             "disclaimer": "AI-generated health guidance from Google Gemini grounded in MediApp's catalogue. Informational only; consult a licensed physician for diagnosis."
         }

@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, CartData, CartItem, Medicine } from "@/lib/api";
 
 const GUEST_CART_KEY = "mediapp_guest_cart";
+const CUSTOM_RX_KEY = "mediapp_custom_rx_cart";
 
 interface CartState {
   cart: CartData | null;
@@ -13,9 +14,52 @@ interface CartState {
   setIsOpen: (open: boolean) => void;
   fetchCart: () => Promise<void>;
   addItem: (medicineId: number, quantity?: number) => Promise<void>;
+  addCustomRxItem: (item: { name: string; strength?: string; dosage_form?: string; unit_price?: number; quantity?: number }) => Promise<void>;
   updateQuantity: (cartItemId: number, quantity: number) => Promise<void>;
   removeItem: (cartItemId: number) => Promise<void>;
   clearCart: () => Promise<void>;
+}
+
+function getStoredCustomRxItems(): CartItem[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(CUSTOM_RX_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomRxItems(items: CartItem[]) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(CUSTOM_RX_KEY, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
+
+function clearCustomRxItems() {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(CUSTOM_RX_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function mergeCustomRxIntoCart(baseCart: CartData): CartData {
+  const customItems = getStoredCustomRxItems();
+  if (customItems.length === 0) return baseCart;
+  const merged = [...baseCart.items, ...customItems];
+  const { pricing, has_prescription_items } = calculatePricing(merged);
+  return {
+    ...baseCart,
+    items: merged,
+    pricing,
+    has_prescription_items: baseCart.has_prescription_items || has_prescription_items,
+  };
 }
 
 function calculatePricing(items: CartItem[]) {
@@ -115,15 +159,15 @@ export const useCartStore = create<CartState>((set, get) => ({
         }
         clearGuestCartStorage();
         const mergedData = await api.cart.get();
-        set({ cart: mergedData });
+        set({ cart: mergeCustomRxIntoCart(mergedData) });
         return;
       }
 
-      set({ cart: data });
+      set({ cart: mergeCustomRxIntoCart(data) });
     } catch {
       // 2. Unauthenticated guest fallback: Restore from persistent localStorage
       const guestCart = getStoredGuestCart();
-      set({ cart: guestCart });
+      set({ cart: mergeCustomRxIntoCart(guestCart) });
     } finally {
       set({ isLoading: false });
     }
@@ -136,7 +180,7 @@ export const useCartStore = create<CartState>((set, get) => ({
         await api.cart.addItem(medicineId, quantity);
         const updated = await api.cart.get();
         clearGuestCartStorage();
-        set({ cart: updated, isOpen: true });
+        set({ cart: mergeCustomRxIntoCart(updated), isOpen: true });
         return;
       } catch (serverErr) {
         // Check if error is unauthenticated; if not, throw for authenticated user
@@ -194,11 +238,48 @@ export const useCartStore = create<CartState>((set, get) => ({
       guestCart.has_prescription_items = has_prescription_items;
 
       saveGuestCart(guestCart);
-      set({ cart: guestCart, isOpen: true });
+      set({ cart: mergeCustomRxIntoCart(guestCart), isOpen: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to add item to cart";
       set({ error: msg });
       throw err;
+    } finally {
+      set({ isLoading: false });
+    }
+  },
+
+  addCustomRxItem: async (item) => {
+    set({ isLoading: true, error: null });
+    try {
+      const existingCustom = getStoredCustomRxItems();
+      const idx = existingCustom.findIndex(
+        (c) => c.name.toLowerCase() === item.name.toLowerCase()
+      );
+      const qty = item.quantity ?? 1;
+      const unitPrice = item.unit_price ?? 120;
+      if (idx >= 0) {
+        existingCustom[idx].quantity += qty;
+      } else {
+        existingCustom.push({
+          cart_item_id: -(Date.now() + Math.floor(Math.random() * 1000)),
+          medicine_id: 0,
+          quantity: qty,
+          name: item.name,
+          generic_name: item.name,
+          strength: item.strength || "Pending Verification",
+          dosage_form: item.dosage_form || "Prescription Item",
+          category: "Prescription (Pharmacist Review)",
+          prescription_required: 1,
+          mrp: unitPrice,
+          unit_price: unitPrice,
+          is_available: 1,
+          stock_quantity: 1,
+          requires_pharmacist_review: true,
+        });
+      }
+      saveCustomRxItems(existingCustom);
+      await get().fetchCart();
+      set({ isOpen: true });
     } finally {
       set({ isLoading: false });
     }
@@ -212,10 +293,21 @@ export const useCartStore = create<CartState>((set, get) => ({
         return;
       }
 
+      if (cartItemId < 0) {
+        const custom = getStoredCustomRxItems();
+        const target = custom.find((i) => i.cart_item_id === cartItemId);
+        if (target) {
+          target.quantity = quantity;
+          saveCustomRxItems(custom);
+          await get().fetchCart();
+        }
+        return;
+      }
+
       try {
         await api.cart.updateItem(cartItemId, quantity);
         const updated = await api.cart.get();
-        set({ cart: updated });
+        set({ cart: mergeCustomRxIntoCart(updated) });
         return;
       } catch {
         // Fallback to guest update
@@ -231,7 +323,7 @@ export const useCartStore = create<CartState>((set, get) => ({
         guestCart.pricing = pricing;
         guestCart.has_prescription_items = has_prescription_items;
         saveGuestCart(guestCart);
-        set({ cart: guestCart });
+        set({ cart: mergeCustomRxIntoCart(guestCart) });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to update item";
@@ -244,10 +336,17 @@ export const useCartStore = create<CartState>((set, get) => ({
   removeItem: async (cartItemId: number) => {
     try {
       set({ isLoading: true, error: null });
+      if (cartItemId < 0) {
+        const custom = getStoredCustomRxItems().filter((i) => i.cart_item_id !== cartItemId);
+        saveCustomRxItems(custom);
+        await get().fetchCart();
+        return;
+      }
+
       try {
         await api.cart.removeItem(cartItemId);
         const updated = await api.cart.get();
-        set({ cart: updated });
+        set({ cart: mergeCustomRxIntoCart(updated) });
         return;
       } catch {
         // Fallback to guest removal
@@ -261,7 +360,7 @@ export const useCartStore = create<CartState>((set, get) => ({
       guestCart.pricing = pricing;
       guestCart.has_prescription_items = has_prescription_items;
       saveGuestCart(guestCart);
-      set({ cart: guestCart });
+      set({ cart: mergeCustomRxIntoCart(guestCart) });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to remove item";
       set({ error: msg });
@@ -279,6 +378,7 @@ export const useCartStore = create<CartState>((set, get) => ({
         // ignore
       }
       clearGuestCartStorage();
+      clearCustomRxItems();
       set({
         cart: {
           cart_id: 0,

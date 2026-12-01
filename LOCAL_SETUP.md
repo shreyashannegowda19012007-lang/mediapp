@@ -36,7 +36,7 @@ Required / configurable keys:
 - `SECRET_KEY=...`
 - `DATABASE_PATH=mediapp.db`
 - `GEMINI_API_KEY=<paste your real Google AI Studio Gemini API key here>`
-- `GEMINI_MODEL=gemini-2.5-flash`
+- `GEMINI_MODEL=gemini-3.5-flash-lite`
 - `DELIVERY_PAYOUT_PER_ORDER=30`
 - `PLATFORM_COMMISSION_PCT=12.0`
 - `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` (optional in demo mode)

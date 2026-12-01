@@ -50,7 +50,13 @@ def is_subsequence(sub: str, full: str) -> bool:
 
 
 def extract_dosage_strength(text: str) -> Optional[str]:
-    """Extracts dosage strength numeric/unit token like '650mg', '500', '40mg'."""
+    """Extracts dosage strength numeric/unit token like '650mg', '200mg/5ml', '40mg'."""
+    m_ratio = re.search(r"\b(\d{1,4}(?:\.\d+)?)\s*(mg|mcg|g|iu)\s*/\s*(\d{1,3}(?:\.\d+)?)?\s*ml\b", text, re.IGNORECASE)
+    if m_ratio:
+        num = m_ratio.group(1)
+        unit = m_ratio.group(2).lower()
+        denom = m_ratio.group(3) or "1"
+        return f"{num}{unit}/{denom}ml"
     m = re.search(r"\b(\d{1,4})\s*(mg|ml|mcg|gm|g|iu|units?)?\b", text, re.IGNORECASE)
     if m:
         num = m.group(1)
@@ -59,13 +65,28 @@ def extract_dosage_strength(text: str) -> Optional[str]:
     return None
 
 
+def infer_dosage_form_group(text: str) -> Optional[str]:
+    """Infers canonical dosage form group ('liquid', 'solid', 'injection', 'topical') from text."""
+    t = (text or "").lower()
+    if re.search(r"(?:\bmg\s*/\s*[a-z0-9]*ml\b|\bmcg\s*/\s*[a-z0-9]*ml\b|\bsuspension\b|\bsusp\b|\bsyrup\b|\bsyr\b|\bsolution\b|\bliquid\b|\bdrops?\b|\b\d+(?:\.\d+)?\s*ml\b)", t):
+        return "liquid"
+    if re.search(r"(?:\binj(?:ection)?\b|\bvial\b|\bampoule\b|\biv\b|\bim\b)", t):
+        return "injection"
+    if re.search(r"(?:\bcream\b|\bointment\b|\bgel\b|\blotion\b)", t):
+        return "topical"
+    if re.search(r"(?:\btab(?:let)?s?\b|\bcap(?:sule)?s?\b|\bpill\b)", t):
+        return "solid"
+    return None
+
+
 MEDICAL_STOPWORDS = {
-    "mg", "ml", "mcg", "gm", "g", "iu", "units", "unit",
+    "mg", "ml", "mcg", "gm", "g", "iu", "units", "unit", "kg", "lbs",
     "tab", "tabs", "tablet", "tablets", "cap", "caps", "capsule", "capsules",
-    "syrup", "suspension", "drops", "inj", "injection", "ointment", "cream", "gel",
-    "od", "bd", "tds", "qid", "sos", "hs", "po", "prn", "stat",
-    "take", "after", "before", "food", "meals", "meal", "daily", "times",
-    "dr", "doctor", "patient", "pt", "name", "date", "age", "sex", "male", "female",
+    "syrup", "suspension", "susp", "drops", "inj", "injection", "ointment", "cream", "gel", "solution", "liquid", "oral", "powder", "water",
+    "od", "bd", "bid", "tds", "tid", "qid", "sos", "hs", "po", "prn", "stat",
+    "take", "after", "before", "food", "meals", "meal", "daily", "day", "days", "times", "once", "twice", "thrice",
+    "dr", "doctor", "patient", "pt", "name", "date", "age", "sex", "male", "female", "dob", "address", "street",
+    "allergies", "allergy", "nkda", "weight", "height", "dispense", "refill", "refills", "arnp",
     "clinic", "hospital", "dispensary", "rx", "mbbs", "md", "ms", "dnb", "reg", "no"
 }
 
@@ -136,6 +157,7 @@ class ClinicalFuzzyMatcher:
                     "requires_cold_chain": int(d.get("requires_cold_chain") or 0),
                     "brand_base": brand_base,
                     "gen_base": gen_base,
+                    "dosage_group": infer_dosage_form_group(f"{d.get('dosage_form') or ''} {name}") or "solid",
                     "full_name_lower": name.lower(),
                 })
 
@@ -145,10 +167,11 @@ class ClinicalFuzzyMatcher:
             conn.close()
 
     @classmethod
-    def match_term(cls, term: str, threshold: float = 0.68) -> Optional[dict[str, Any]]:
+    def match_term(cls, term: str, threshold: float = 0.75, dosage_group_hint: Optional[str] = None) -> Optional[dict[str, Any]]:
         """
         Matches a single raw token / phrase (e.g. 'Dl 650', 'Augmntn')
-        against the genuine catalogue using multi-tier fuzzy matching.
+        against the genuine catalogue using >= 75% token similarity and
+        dosage-form compatibility (e.g. liquid prescriptions only match liquid SKUs).
         """
         clean_term = term.strip()
         if len(clean_term) < 2:
@@ -157,10 +180,11 @@ class ClinicalFuzzyMatcher:
         catalogue = cls.load_catalogue()
         term_lower = clean_term.lower()
 
-        # Extract numeric dosage if present in query
+        # Extract numeric dosage and dosage form group if present in query
         query_strength = extract_dosage_strength(term_lower)
-        query_num = re.search(r"\b\d{2,4}\b", term_lower)
-        query_num_str = query_num.group(0) if query_num else None
+        query_dosage_group = infer_dosage_form_group(term_lower) or dosage_group_hint
+        query_num = re.search(r"\b(\d{2,4})\b", term_lower)
+        query_num_str = query_num.group(1) if query_num else None
 
         # Clean query alphabetic core
         words = [w for w in re.findall(r"[A-Za-z]+", term_lower) if w not in MEDICAL_STOPWORDS]
@@ -174,50 +198,58 @@ class ClinicalFuzzyMatcher:
         best_score = 0.0
 
         for item in catalogue:
+            # Strict dosage form guard: never map a liquid/suspension Rx to a Tablet/Capsule
+            if query_dosage_group and item.get("dosage_group") and query_dosage_group != item["dosage_group"]:
+                continue
+
             score = 0.0
+            brand_base = item["brand_base"]
+            gen_base = item["gen_base"]
 
             # 1. Exact full name match
             if term_lower == item["full_name_lower"]:
                 score = 1.0
 
             # 2. Exact brand base match (e.g. 'dolo' == item.brand_base)
-            elif core_query == item["brand_base"]:
-                score = 0.92
+            elif core_query == brand_base:
+                score = 0.94
 
-            # 3. Prefix match on brand base (e.g. 'pantoc' is prefix of 'pantocid')
-            elif item["brand_base"].startswith(core_query) and len(core_query) >= 2:
-                cov = len(core_query) / float(len(item["brand_base"]))
+            # 3. Prefix match on brand base (require >= 3 chars or >= 50% coverage)
+            elif brand_base.startswith(core_query) and (len(core_query) >= 3 or len(core_query) / max(1, len(brand_base)) >= 0.5):
+                cov = len(core_query) / float(len(brand_base))
                 score = 0.86 + 0.06 * cov
 
-            # 4. Brand base prefix of query (e.g. query 'augmentin625' starts with 'augmentin', or 'pantoc' starts with 'pan')
-            elif core_query.startswith(item["brand_base"]) and len(item["brand_base"]) >= 2:
-                cov = len(item["brand_base"]) / float(len(core_query))
+            # 4. Brand base prefix of query (e.g. 'augmentin625' starts with 'augmentin')
+            elif core_query.startswith(brand_base) and len(brand_base) >= 3:
+                cov = len(brand_base) / float(len(core_query))
                 score = 0.82 + 0.06 * cov
 
-            # 5. Generic molecule core match (e.g. 'paracetamol')
-            elif core_query == item["gen_base"] and len(core_query) >= 3:
+            # 5. Active ingredient / generic molecule core match (>= 75% token similarity)
+            elif core_query == gen_base and len(core_query) >= 4:
+                score = 0.90
+            elif gen_base.startswith(core_query) and len(core_query) >= 4 and (len(core_query) / max(1, len(gen_base))) >= 0.75:
                 score = 0.85
-            elif item["gen_base"].startswith(core_query) and len(core_query) >= 3:
-                score = 0.82
 
-            # 6. Subsequence ligature matching (e.g. 'dl' in 'dolo', 'augmntn' in 'augmentin')
-            elif is_subsequence(core_query, item["brand_base"]) and len(core_query) >= 2:
+            # 6. Subsequence ligature matching (strictly bounded to avoid spurious short-token matches)
+            elif is_subsequence(core_query, brand_base) and len(core_query) >= 2 and (len(core_query) / max(1, len(brand_base))) >= 0.45:
                 score = 0.78
-            elif is_subsequence(core_query, item["gen_base"]) and len(core_query) >= 3:
-                score = 0.75
+            elif is_subsequence(core_query, gen_base) and len(core_query) >= 4 and (len(core_query) / max(1, len(gen_base))) >= 0.55:
+                score = 0.76
 
             else:
-                # 7. Levenshtein edit distance on brand base
-                ratio_brand = similarity_ratio(core_query, item["brand_base"])
-                # Also check Levenshtein against generic base
-                ratio_gen = similarity_ratio(core_query, item["gen_base"]) if len(core_query) >= 3 else 0.0
+                # 7. Levenshtein edit distance on brand base and active ingredient (>= 75% threshold)
+                ratio_brand = similarity_ratio(core_query, brand_base)
+                ratio_gen = similarity_ratio(core_query, gen_base) if len(core_query) >= 4 else 0.0
                 score = max(ratio_brand, ratio_gen)
 
-            # Strength reinforcement bonus
-            if query_num_str and query_num_str in item["clean_strength"]:
-                score = min(1.0, score + 0.12)
+            # Strength reinforcement / mismatch guard
+            if query_num_str:
+                if query_num_str in item["clean_strength"]:
+                    score = min(1.0, score + 0.10)
+                elif item["clean_strength"]:
+                    score = max(0.0, score - 0.12)
             elif query_strength and query_strength in item["clean_strength"]:
-                score = min(1.0, score + 0.15)
+                score = min(1.0, score + 0.12)
 
             if score > best_score:
                 best_score = score
@@ -244,7 +276,7 @@ class ClinicalFuzzyMatcher:
         return None
 
     @classmethod
-    def match_prescription_lines(cls, text: str, threshold: float = 0.68) -> list[dict[str, Any]]:
+    def match_prescription_lines(cls, text: str, threshold: float = 0.75) -> list[dict[str, Any]]:
         """
         Parses OCR multiline text, extracts candidate medical tokens,
         and matches against catalogue without duplicates.
@@ -258,12 +290,15 @@ class ClinicalFuzzyMatcher:
         # Split text into lines, then filter clinical lines
         lines = [line.strip() for line in re.split(r"[\r\n;,]+", text) if line.strip()]
 
-        for line in lines:
+        for idx, line in enumerate(lines):
             # Skip lines that are purely doctor/patient headers, dates, hospital names, or credentials
             if re.search(r"(?:\bDr\.?|\bDoctor|\bPatient|\bPt\.?|\bName|\bDate|\bAge|\bSex|\bHospital|\bClinic|\bMBBS|\bMD\b|\bMS\b|\bReg\.?)\b", line, re.IGNORECASE):
                 continue
 
-            match = cls.match_term(line, threshold=threshold)
+            next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+            hint_group = infer_dosage_form_group(line) or infer_dosage_form_group(next_line)
+
+            match = cls.match_term(line, threshold=threshold, dosage_group_hint=hint_group)
             if match and match["medicine_id"] not in seen_ids:
                 seen_ids.add(match["medicine_id"])
                 results.append(match)
@@ -275,7 +310,7 @@ class ClinicalFuzzyMatcher:
                 for w in words:
                     w_clean = re.sub(r"[^A-Za-z0-9]", "", w)
                     if len(w_clean) >= 4 and not re.match(r"^\d+$", w_clean) and w_clean.lower() not in MEDICAL_STOPWORDS:
-                        sub_match = cls.match_term(w_clean, threshold=threshold)
+                        sub_match = cls.match_term(w_clean, threshold=threshold, dosage_group_hint=hint_group)
                         if sub_match and sub_match["medicine_id"] not in seen_ids:
                             seen_ids.add(sub_match["medicine_id"])
                             results.append(sub_match)
