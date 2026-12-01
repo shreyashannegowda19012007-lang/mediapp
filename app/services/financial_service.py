@@ -153,10 +153,10 @@ class FinancialService:
                 cur.execute(
                     """
                     INSERT INTO delivery_earnings (
-                        order_id, delivery_person_id, payout_amount_paise, status
-                    ) VALUES (?, ?, ?, 'pending')
+                        order_id, delivery_person_id, amount, payout_status, payout_amount_paise, status
+                    ) VALUES (?, ?, ?, 'pending', ?, 'pending')
                     """,
-                    (order_id, order["delivery_person_id"], deliv_paise),
+                    (order_id, order["delivery_person_id"], from_paise(deliv_paise), deliv_paise),
                 )
                 cur.execute(
                     """

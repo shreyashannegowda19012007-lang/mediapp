@@ -78,12 +78,12 @@ def _apply_v2(cur):
     for col_name, col_def in (
         ("amount", "REAL NOT NULL DEFAULT 0"),
         ("payout_status", "TEXT NOT NULL DEFAULT 'pending'"),
-        ("earned_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+        ("earned_at", "TIMESTAMP"),
         ("payout_amount_paise", "INTEGER NOT NULL DEFAULT 0"),
         ("status", "TEXT NOT NULL DEFAULT 'pending'"),
         ("payout_id", "INTEGER"),
-        ("created_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
-        ("updated_at", "TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+        ("created_at", "TIMESTAMP"),
+        ("updated_at", "TIMESTAMP"),
         ("paid_at", "TIMESTAMP"),
     ):
         if col_name not in de_cols:

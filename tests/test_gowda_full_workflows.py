@@ -213,6 +213,8 @@ def test_d_to_g_complete_cross_portal_financial_workflow(app, client):
     # 1. Customer logs in, adds verified medicine (Dolo 250mg Suspension ID 300), checks out
     cust = app.test_client()
     assert cust.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    with cust.session_transaction() as sess:
+        sess["auth_provider"] = "google"
     cust.delete("/api/cart")
     assert cust.post("/api/cart/items", json={"medicine_id": 300, "quantity": 2, "pharmacy_id": 1}).status_code == 200
 
@@ -264,16 +266,13 @@ def test_d_to_g_complete_cross_portal_financial_workflow(app, client):
     assert pharm.post(f"/api/pharmacy/orders/{order_id}/pack").status_code == 200
     assert pharm.post(f"/api/pharmacy/orders/{order_id}/dispatch", json={"cold_chain_batch": "CC-TEST"}).status_code == 200
 
-    # 3. Delivery accepts -> pickup -> in_transit -> verify OTP (DELIVERED)
+    # 3. Delivery accepts -> in_transit -> complete (no OTP required)
     deliv = app.test_client()
-    assert deliv.post("/api/auth/demo-login", json={"role": "delivery"}).status_code == 200
+    assert deliv.post("/api/auth/login", json={"email": "delivery@mediapp.local", "password": "Delivery@123"}).status_code == 200
     assert deliv.post(f"/api/delivery/orders/{order_id}/accept").status_code == 200
     assert deliv.post(f"/api/delivery/orders/{order_id}/pickup").status_code == 200
     assert deliv.post(f"/api/delivery/orders/{order_id}/in-transit").status_code == 200
-
-    with app.app_context():
-        otp = query_db("SELECT delivery_otp FROM orders WHERE id = ?", (order_id,), one=True)["delivery_otp"]
-    assert deliv.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": otp}).status_code == 200
+    assert deliv.post(f"/api/delivery/orders/{order_id}/complete", json={"proof_of_delivery": "Delivered at doorstep"}).status_code == 200
 
     # 4. Verify Pharmacy & Delivery earnings recorded (1 row each, no duplicates)
     with app.app_context():
@@ -284,7 +283,7 @@ def test_d_to_g_complete_cross_portal_financial_workflow(app, client):
 
     # 5. Admin inspects financials & simulates payouts
     admin = app.test_client()
-    assert admin.post("/api/auth/demo-login", json={"role": "admin"}).status_code == 200
+    assert admin.post("/api/auth/login", json={"username": "admin", "password": "Admin@123"}).status_code == 200
     fin_res = admin.get("/api/admin/financials")
     assert fin_res.status_code == 200
     assert fin_res.get_json()["summary"]["pending_payouts"] > 0

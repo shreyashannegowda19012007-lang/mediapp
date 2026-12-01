@@ -6,6 +6,12 @@ pharmacy unpaid-prepaid gating, and Admin transaction analytics.
 """
 
 
+def _login_google_customer(client):
+    assert client.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    with client.session_transaction() as sess:
+        sess["auth_provider"] = "google"
+
+
 def _create_prepaid_order(client, payment_method="UPI"):
     client.delete("/api/cart")
     add_res = client.post("/api/cart/items", json={"medicine_id": 1, "quantity": 1, "pharmacy_id": 1})
@@ -21,7 +27,7 @@ def _create_prepaid_order(client, payment_method="UPI"):
 
 def test_upi_success_and_failure_scenarios(app):
     cust = app.test_client()
-    assert cust.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    _login_google_customer(cust)
     order_id, total_amount = _create_prepaid_order(cust, "UPI")
 
     init_res = cust.post("/api/payments/create-order", json={"order_id": order_id, "payment_method": "UPI"})
@@ -64,7 +70,7 @@ def test_upi_success_and_failure_scenarios(app):
 
 def test_card_success_failure_and_raw_pan_cvv_rejection(app):
     cust = app.test_client()
-    assert cust.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    _login_google_customer(cust)
     order_id, total_amount = _create_prepaid_order(cust, "CARD")
 
     # Reject raw card_number / cvv
@@ -106,7 +112,7 @@ def test_card_success_failure_and_raw_pan_cvv_rejection(app):
 
 def test_net_banking_success_failure_and_cancel_retry(app):
     cust = app.test_client()
-    assert cust.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    _login_google_customer(cust)
     order_id, total_amount = _create_prepaid_order(cust, "NET_BANKING")
 
     # Cancel payment
@@ -145,7 +151,7 @@ def test_net_banking_success_failure_and_cancel_retry(app):
 
 def test_security_spoofing_rejection_and_unpaid_pharmacy_gate(app):
     cust = app.test_client()
-    assert cust.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    _login_google_customer(cust)
     order_id, total_amount = _create_prepaid_order(cust, "UPI")
 
     # Client-supplied payment_status=SUCCESS must be rejected
@@ -193,7 +199,7 @@ def test_security_spoofing_rejection_and_unpaid_pharmacy_gate(app):
 
 def test_idor_protection_and_customer_admin_transaction_views(app):
     cust1 = app.test_client()
-    assert cust1.post("/api/auth/demo-login", json={"role": "customer"}).status_code == 200
+    _login_google_customer(cust1)
     order_id, total_amount = _create_prepaid_order(cust1, "UPI")
 
     ok_pay = cust1.post("/api/payments/verify", json={
@@ -222,7 +228,7 @@ def test_idor_protection_and_customer_admin_transaction_views(app):
 
     # Admin financials includes breakdown & transactions
     admin = app.test_client()
-    assert admin.post("/api/auth/demo-login", json={"role": "admin"}).status_code == 200
+    assert admin.post("/api/auth/login", json={"username": "admin", "password": "Admin@123"}).status_code == 200
     fin_res = admin.get("/api/admin/financials")
     assert fin_res.status_code == 200
     fin = fin_res.get_json()

@@ -275,7 +275,15 @@ def get_delivery_earnings():
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     user_id = session["user_id"]
-    return jsonify({"status": "success", "earnings": _compute_earnings_summary(user_id)})
+    if session.get("role") == "admin" and request.args.get("delivery_person_id", type=int):
+        user_id = request.args.get("delivery_person_id", type=int)
+    from app.services.financial_service import FinancialService
+    return jsonify({
+        "status": "success",
+        "delivery_person_id": user_id,
+        "earnings": _compute_earnings_summary(user_id),
+        "financials": FinancialService.get_delivery_financials(user_id),
+    })
 
 
 @delivery_bp.route("/location", methods=["POST"])
@@ -661,13 +669,19 @@ def complete_delivery(order_id: str):
                 conn=conn,
             )
 
-            # Record payout exactly once per order (UNIQUE(order_id) + INSERT OR IGNORE)
+            # Record payout exactly once per order and keep both amount (INR) and payout_amount_paise in sync
             cur.execute(
                 """
-                INSERT OR IGNORE INTO delivery_earnings (order_id, delivery_person_id, amount, payout_status)
-                VALUES (?, ?, ?, 'pending')
+                INSERT INTO delivery_earnings (order_id, delivery_person_id, amount, payout_status, payout_amount_paise, status)
+                VALUES (?, ?, ?, 'pending', ?, 'pending')
+                ON CONFLICT(order_id) DO UPDATE SET
+                    amount = excluded.amount,
+                    payout_amount_paise = CASE
+                        WHEN delivery_earnings.payout_amount_paise > 0 THEN delivery_earnings.payout_amount_paise
+                        ELSE excluded.payout_amount_paise
+                    END
                 """,
-                (order_id, delivery_uid, payout_amount),
+                (order_id, delivery_uid, payout_amount, int(round(payout_amount * 100))),
             )
             RealtimeService.emit_event(
                 "delivery.earnings_updated",

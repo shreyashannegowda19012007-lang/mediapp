@@ -287,6 +287,8 @@ def test_admin_analytics_on_empty_database(app, client):
     client.post("/api/auth/login", json={"username": "admin", "password": "Admin@123"})
     with app.app_context():
         with get_db() as conn:
+            conn.execute("DELETE FROM financial_ledger_entries")
+            conn.execute("DELETE FROM pharmacy_earnings")
             conn.execute("DELETE FROM delivery_earnings")
             conn.execute("DELETE FROM orders")
     res = client.get("/api/admin/analytics")
