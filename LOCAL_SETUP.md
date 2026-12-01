@@ -89,5 +89,24 @@ Open in your browser:
 
 ```powershell
 $env:PYTHONPATH="."
-.\.venv\Scripts\python.exe -m pytest tests/test_gowda_full_workflows.py tests/test_auth_rbac.py tests/test_api_orders.py tests/test_cart_and_auth_persistence.py tests/test_ddi.py tests/test_pricing.py tests/test_state_machine.py -v
+.\.venv\Scripts\python.exe -m pytest tests/test_mediapp_pay_gateway.py tests/test_api_payments.py tests/test_gowda_full_workflows.py tests/test_auth_rbac.py tests/test_api_orders.py tests/test_cart_and_auth_persistence.py tests/test_ddi.py tests/test_pricing.py tests/test_state_machine.py -v
 ```
+
+---
+
+## 8. MediApp Pay — Simulated Payment Gateway
+
+MediApp uses **MediApp Pay** as its built-in simulated payment gateway. Only the payment authorization step is simulated (**SIMULATED PAYMENT — NO REAL MONEY WILL BE CHARGED.**); all order creation, inventory updates, pharmacy fulfillment, delivery tracking, financial ledgers, and partner payouts run against the real SQLite database.
+
+### Supported Payment Methods & Test Triggers
+
+| Method | Success Test Flow | Failure / Decline Test Trigger |
+| :--- | :--- | :--- |
+| **UPI** | Select Google Pay, PhonePe, Paytm, or BHIM and enter a valid VPA (e.g. `patient@okicici`) | Enter `fail@upi`, `decline@ybl`, or `insufficient@okaxis` |
+| **Card (Test Presets)** | Select a Visa / Mastercard / RuPay test preset (`1111`, `4444`, `8888`) | Select the **Test Decline Card (`0002`)** preset |
+| **Net Banking** | Select an Indian bank (`HDFC`, `ICICI`, `SBI`, `AXIS`, `KOTAK`) and click **Authorize** | Select **Simulated Decline Bank (`TEST_FAIL`)** or click **Decline** |
+| **Cash on Delivery (COD)** | Completes order placement immediately as `unpaid` (collected at doorstep) | N/A |
+
+- **Security Guard**: Raw card numbers and CVVs are never collected, sent, or stored; the backend rejects any payload containing `card_number`, `cvv`, or client-spoofed `payment_status`.
+- **Pharmacy Gate**: Prepaid orders (`UPI`, `CARD`, `NET_BANKING`) remain hidden from pharmacies until payment succeeds.
+- **Receipts & Admin Ledger**: Customers can view payment history and print simulated receipts in **My Orders & Payments**; Admins can inspect all simulated transactions and method breakdowns in **Admin -> Financial & Payouts**.

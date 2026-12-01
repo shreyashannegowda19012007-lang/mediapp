@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS orders (
     discount REAL NOT NULL DEFAULT 0.0 CHECK(discount >= 0),
     total_amount REAL NOT NULL CHECK(total_amount >= 0),
     currency TEXT NOT NULL DEFAULT 'INR',
+    payment_method TEXT NOT NULL DEFAULT 'COD',
     payment_status TEXT NOT NULL DEFAULT 'pending' CHECK(payment_status IN ('pending', 'paid', 'failed', 'refunded')),
     order_status TEXT NOT NULL DEFAULT 'PLACED' CHECK(order_status IN (
         'PLACED',
@@ -220,6 +221,7 @@ CREATE TABLE IF NOT EXISTS payments (
     provider TEXT NOT NULL CHECK(provider IN ('demo', 'razorpay')),
     amount REAL NOT NULL CHECK(amount >= 0),
     currency TEXT NOT NULL DEFAULT 'INR',
+    payment_method TEXT DEFAULT 'UPI',
     status TEXT NOT NULL DEFAULT 'initiated' CHECK(status IN ('initiated', 'success', 'failed', 'refunded')),
     transaction_reference TEXT UNIQUE NOT NULL,
     provider_order_id TEXT,

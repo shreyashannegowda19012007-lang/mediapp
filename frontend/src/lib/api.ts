@@ -548,18 +548,45 @@ export const api = {
       }>("/api/delivery/earnings"),
   },
 
-  // Payment Processing & Gateways
+  // Payment Processing & Gateways (MediApp Pay)
   payments: {
-    createOrder: (orderId: number | string) =>
+    createOrder: (orderId: number | string, paymentMethod = "UPI") =>
       apiFetch<{ status: string; payment_order: Record<string, unknown> }>("/api/payments/create-order", {
         method: "POST",
-        body: JSON.stringify({ order_id: orderId }),
+        body: JSON.stringify({ order_id: orderId, payment_method: paymentMethod }),
       }),
     verify: (orderId: number | string, paymentData: Record<string, unknown>) =>
-      apiFetch<{ status: string; message: string }>("/api/payments/verify", {
+      apiFetch<{
+        status: string;
+        message?: string;
+        order_id?: string;
+        amount?: number;
+        transaction_reference?: string;
+        payment_method?: string;
+        disclosure?: string;
+      }>("/api/payments/verify", {
         method: "POST",
         body: JSON.stringify({ order_id: orderId, ...paymentData }),
       }),
+    myTransactions: () =>
+      apiFetch<{
+        status: string;
+        transactions: Array<{
+          id: number;
+          order_id: string;
+          amount: number;
+          currency: string;
+          payment_method: string;
+          status: string;
+          display_status: string;
+          transaction_reference: string;
+          order_status: string;
+          order_payment_status: string;
+          failure_reason?: string;
+          disclosure: string;
+          created_at: string;
+        }>;
+      }>("/api/payments/my-transactions"),
   },
 
   // AI Clinical Consultation & Emergency Triage
@@ -684,9 +711,11 @@ export const api = {
         label: string;
         settings: { commission_rate_pct: number; delivery_payout_per_order: number };
         summary: {
+          total_payment_attempts?: number;
           customer_payments_received: number;
           successful_payments_count: number;
           failed_payments_count: number;
+          cancelled_payments_count?: number;
           refunds_amount: number;
           refunds_count: number;
           gross_medicine_sales: number;
@@ -696,6 +725,19 @@ export const api = {
           pending_payouts: number;
           completed_payouts: number;
         };
+        payment_method_breakdown?: Array<{ method: string; count: number; success_amount: number }>;
+        transactions?: Array<{
+          id: number;
+          order_id: string;
+          customer_name: string;
+          customer_email: string;
+          order_status: string;
+          payment_method: string;
+          amount: number;
+          status: string;
+          transaction_reference: string;
+          created_at: string;
+        }>;
         pharmacy_analytics: Array<{
           recipient_type: string;
           recipient_id: number;

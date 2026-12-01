@@ -4,11 +4,12 @@ Tracks schema versions and applies incremental database modifications safely.
 """
 from app.database import get_connection, init_db
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 MIGRATIONS = {
     1: "Initial schema creation with core tables, foreign keys, and indexes",
     2: "Add delivery_earnings, delivery_rejections, platform_settings, realtime_events, single-admin invariant, and financial payout ledger",
+    3: "Add payment_method tracking on orders and payments for MediApp Pay gateway",
 }
 
 
@@ -106,6 +107,15 @@ def _apply_v2(cur):
     """)
 
 
+def _apply_v3(cur):
+    order_cols = {row[1] for row in cur.execute("PRAGMA table_info(orders)").fetchall()}
+    if "payment_method" not in order_cols:
+        cur.execute("ALTER TABLE orders ADD COLUMN payment_method TEXT NOT NULL DEFAULT 'COD'")
+    pay_cols = {row[1] for row in cur.execute("PRAGMA table_info(payments)").fetchall()}
+    if "payment_method" not in pay_cols:
+        cur.execute("ALTER TABLE payments ADD COLUMN payment_method TEXT DEFAULT 'UPI'")
+
+
 def apply_migrations(db_path: str = None):
     """Checks schema_migrations and applies any outstanding migrations."""
     init_db(db_path)
@@ -131,14 +141,17 @@ def apply_migrations(db_path: str = None):
                     "INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('platform_fee_rate', '0.05')"
                 )
                 _apply_v2(cur)
+            elif version == 3:
+                _apply_v3(cur)
             cur.execute(
                 "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
                 (version, desc)
             )
             print(f"Applied migration {version}: {desc}")
 
-    # Ensure financial tables exist even if migration marker was already present
+    # Ensure financial tables and columns exist even if migration marker was already present
     _apply_v2(cur)
+    _apply_v3(cur)
 
     conn.commit()
     conn.close()

@@ -243,7 +243,7 @@ def test_d_to_g_complete_cross_portal_financial_workflow(app, client):
         "order_id": order_id, "status": "success", "payment_method": "DEMO_UPI", "amount": total_amount
     })
     assert ok_pay.status_code == 200
-    assert "DEMO_TXN_" in ok_pay.get_json()["transaction_reference"]
+    assert ok_pay.get_json()["transaction_reference"].startswith(("MPAY_TXN_", "DEMO_TXN_"))
 
     # Test D: Duplicate payment attempt is idempotent (does not create a 2nd ledger entry)
     dup_pay = cust.post("/api/payments/verify", json={
