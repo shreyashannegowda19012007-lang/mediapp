@@ -15,7 +15,7 @@ def seed_database(db_path: str = None):
     conn = get_connection(db_path)
     cur = conn.cursor()
 
-    # 1. Seed Demo Users
+    # 1. Seed Demo Users (Non-admin personas)
     users_data = [
         ("customer@mediapp.local", "Customer@123", "Aditi Sharma", "+91 9876543210", "customer"),
         ("demo.customer@mediapp.local", "Customer@123", "Aditi Sharma", "+91 9876543210", "customer"),
@@ -29,8 +29,6 @@ def seed_database(db_path: str = None):
         ("rajesh.delivery@mediapp.local", "Delivery@123", "Rajesh Kumar", "+91 9123456789", "delivery"),
         ("delivery2@mediapp.local", "Delivery@123", "Vikram Singh", "+91 9123456780", "delivery"),
         ("suresh.delivery@mediapp.local", "Delivery@123", "Suresh Nair", "+91 9123456780", "delivery"),
-        ("admin@mediapp.local", "Admin@123", "System Administrator", "+91 9999900000", "admin"),
-        ("demo.admin@mediapp.local", "Admin@123", "Dr. Neha Rao (Chief Administrator)", "+91 9999900000", "admin")
     ]
 
     user_ids = {}
@@ -47,6 +45,29 @@ def seed_database(db_path: str = None):
         else:
             cur.execute("UPDATE users SET password_hash = ? WHERE email = ?", (hashed, email))
             user_ids[email] = row[0]
+
+    # 1b. Bootstrap Single Administrator Account (never overwrite existing admin password)
+    cur.execute("SELECT id, email FROM users WHERE role = 'admin' LIMIT 1")
+    existing_admin = cur.fetchone()
+    if not existing_admin:
+        bootstrap_pw = os.getenv("ADMIN_BOOTSTRAP_PASSWORD", "").strip()
+        if not bootstrap_pw:
+            app_env = os.getenv("APP_ENV", "development").strip().lower()
+            if app_env == "production":
+                raise RuntimeError("ADMIN_BOOTSTRAP_PASSWORD must be set in production to bootstrap the single administrator account.")
+            bootstrap_pw = "Admin@123"
+        admin_hash = generate_password_hash(bootstrap_pw)
+        cur.execute(
+            "INSERT INTO users (email, password_hash, full_name, phone, role, is_active) VALUES (?, ?, ?, ?, 'admin', 1)",
+            ("admin@mediapp.local", admin_hash, "System Administrator", "+91 9999900000")
+        )
+        user_ids["admin@mediapp.local"] = cur.lastrowid
+    else:
+        user_ids[existing_admin[1]] = existing_admin[0]
+
+    # 1c. Default Platform Settings
+    cur.execute("INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('delivery_payout_rate', '75.0')")
+    cur.execute("INSERT OR IGNORE INTO platform_settings (key, value) VALUES ('platform_fee_rate', '0.05')")
 
     # 2. Seed Customer Addresses
     customer_id = user_ids["demo.customer@mediapp.local"]

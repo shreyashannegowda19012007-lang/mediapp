@@ -126,7 +126,38 @@ def list_pharmacy_orders():
             ORDER BY o.created_at DESC
         """, (pharmacy_id,))
 
-    return jsonify({"status": "success", "orders": [dict(o) for o in orders]})
+    import json
+    enriched = []
+    for o in orders:
+        d = dict(o)
+        items = query_db(
+            """
+            SELECT medicine_id, medicine_name_snapshot as medicine_name,
+                   strength_snapshot as strength, quantity, unit_price, total_price
+            FROM order_items WHERE order_id = ?
+            """,
+            (o["id"],),
+        )
+        d["items"] = [dict(it) for it in items]
+        d["items_count"] = sum(it["quantity"] for it in items)
+        try:
+            parsed = json.loads(d.get("delivery_address_json") or "{}")
+            if isinstance(parsed, dict):
+                d["delivery_address"] = ", ".join(
+                    str(parsed.get(k, "")).strip()
+                    for k in ("line1", "address_line1", "city", "pincode")
+                    if parsed.get(k)
+                ) or "Customer Address"
+            else:
+                d["delivery_address"] = str(parsed)
+        except Exception:
+            d["delivery_address"] = str(d.get("delivery_address_json") or "")
+        if d.get("delivery_person_id"):
+            dp = query_db("SELECT full_name FROM users WHERE id = ?", (d["delivery_person_id"],), one=True)
+            d["delivery_person_name"] = dp["full_name"] if dp else None
+        enriched.append(d)
+
+    return jsonify({"status": "success", "orders": enriched})
 
 @pharmacy_bp.route("/orders/<string:order_id>/pack", methods=["POST"])
 @login_required
@@ -184,7 +215,7 @@ def dispatch_order(order_id: str):
     if session.get("role") != "admin" and order["pharmacy_id"] != pharmacy_id:
         return jsonify({"error": "Access denied. Order belongs to another pharmacy store."}), 403
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     batch = data.get("cold_chain_batch", "CC-2026-N8")
     try:
         if order["order_status"] != "PREPARING":
@@ -253,7 +284,7 @@ def reject_order(order_id: str):
     if session.get("role") != "admin" and order["pharmacy_id"] != pharmacy_id:
         return jsonify({"error": "Access denied. Order belongs to another pharmacy store."}), 403
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     reason = data.get("reason", "Rejected by pharmacy")
     try:
         updated = OrderService.transition_order_status(
@@ -264,6 +295,51 @@ def reject_order(order_id: str):
             notes=f"Pharmacy rejected: {reason}"
         )
         return jsonify({"status": "success", "message": "Order rejected and cancelled.", "order": updated})
+    except PermissionError as pe:
+        return jsonify({"error": str(pe)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@pharmacy_bp.route("/orders/<string:order_id>/confirm-pickup", methods=["POST"])
+@pharmacy_bp.route("/orders/<string:order_id>/picked-up", methods=["POST"])
+@login_required
+@roles_required("pharmacy", "admin")
+def confirm_pickup(order_id: str):
+    """Confirms physical package handover from pharmacy to assigned delivery partner."""
+    try:
+        pharmacy_id = get_current_pharmacy_id()
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+
+    order = query_db("SELECT pharmacy_id, order_status, delivery_person_id FROM orders WHERE id = ?", (order_id,), one=True)
+    if not order:
+        return jsonify({"error": f"Order '{order_id}' not found."}), 404
+    if session.get("role") != "admin" and order["pharmacy_id"] != pharmacy_id:
+        return jsonify({"error": "Access denied. Order belongs to another pharmacy store."}), 403
+    if order["order_status"] != "DELIVERY_ASSIGNED":
+        return jsonify({"error": f"Order cannot be marked picked up from status '{order['order_status']}'."}), 400
+
+    try:
+        conn = get_db()
+        with conn:
+            conn.execute(
+                """
+                UPDATE delivery_assignments
+                SET status = 'picked_up', pickup_time = CURRENT_TIMESTAMP
+                WHERE order_id = ?
+                """,
+                (order_id,),
+            )
+            updated = OrderService.transition_order_status(
+                order_id=order_id,
+                target_status="PICKED_UP",
+                user_id=session["user_id"],
+                user_role=session["role"],
+                notes="Physical pickup confirmed by pharmacy",
+                conn=conn,
+            )
+        return jsonify({"status": "success", "message": "Pickup confirmed by pharmacy.", "order": updated})
     except PermissionError as pe:
         return jsonify({"error": str(pe)}), 403
     except ValueError as e:
@@ -333,7 +409,7 @@ def add_inventory_item():
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     medicine_id = data.get("medicine_id")
     quantity = data.get("quantity")
     unit_price = data.get("unit_price")
@@ -373,7 +449,7 @@ def update_inventory_item(medicine_id: int):
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
 
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     quantity = data.get("quantity")
     unit_price = data.get("unit_price")
     is_available = data.get("is_available")

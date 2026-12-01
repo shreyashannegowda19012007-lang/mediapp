@@ -19,6 +19,47 @@ prescription_bp = Blueprint("prescriptions", __name__, url_prefix="/api/prescrip
 def allowed_file(filename: str) -> bool:
     return "." in filename and filename.rsplit(".", 1)[1].lower() in Config.ALLOWED_EXTENSIONS
 
+@prescription_bp.route("/scan", methods=["POST"])
+def scan_prescription_public():
+    """Public stateless OCR scan for Customer Portal browsing before sign-in (does not persist user records)."""
+    if "file" not in request.files:
+        return jsonify({"error": "No file part in scan request."}), 400
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"error": "No file selected."}), 400
+    if not allowed_file(file.filename):
+        return jsonify({
+            "error": f"Unsupported file type. Allowed formats: {', '.join(sorted(Config.ALLOWED_EXTENSIONS))}."
+        }), 400
+
+    original_name = secure_filename(file.filename)
+    extension = original_name.rsplit(".", 1)[1].lower()
+    upload_folder = Config.UPLOAD_FOLDER
+    os.makedirs(upload_folder, exist_ok=True)
+    temp_path = os.path.join(upload_folder, f"tmp_scan_{secrets.token_hex(8)}.{extension}")
+    try:
+        file.save(temp_path)
+        if os.path.getsize(temp_path) == 0:
+            return jsonify({"error": "Uploaded file is empty (0 bytes)."}), 400
+        mime_type = file.mimetype or "application/octet-stream"
+        ocr_result = OCRService.process_document(temp_path, mime_type)
+        return jsonify({
+            "status": "success",
+            "ocr_status": ocr_result.get("provider", "ocr"),
+            "extracted_text": ocr_result.get("raw_text", ""),
+            "detected_medicines": ocr_result.get("extracted_medicines", []),
+            "ocr_confidence": ocr_result.get("confidence", 0.0),
+        })
+    except Exception as e:
+        return jsonify({"error": f"OCR scan failed: {str(e)}"}), 400
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
+
+
 @prescription_bp.route("/upload", methods=["POST"])
 @login_required
 def upload_prescription():

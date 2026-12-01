@@ -158,9 +158,11 @@ export interface UserSession {
   email: string;
   full_name: string;
   role: "customer" | "pharmacy" | "delivery" | "admin";
+  active_role?: "customer" | "pharmacy" | "delivery" | "admin";
   auth_provider?: "google" | "password" | "demo" | "legacy";
   phone?: string;
   authorized_roles?: string[];
+  profile_image?: string;
 }
 
 async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
@@ -214,6 +216,23 @@ export const api = {
         method: "POST",
         body: JSON.stringify(credentials),
       });
+      if (typeof window !== "undefined" && res.token) {
+        localStorage.setItem("mediapp_token", res.token);
+      }
+      return res;
+    },
+    getPharmacies: () =>
+      apiFetch<{ status: string; pharmacies: Array<{ id: number; name: string; address: string; city: string; pincode: string }> }>(
+        "/api/auth/pharmacies"
+      ),
+    pharmacyLogin: async (pharmacy_id: number, password: string) => {
+      const res = await apiFetch<{ status: string; user: UserSession; token?: string; pharmacy: { id: number; name: string } }>(
+        "/api/auth/pharmacy-login",
+        {
+          method: "POST",
+          body: JSON.stringify({ pharmacy_id, password }),
+        }
+      );
       if (typeof window !== "undefined" && res.token) {
         localStorage.setItem("mediapp_token", res.token);
       }
@@ -290,6 +309,17 @@ export const api = {
 
   // Prescriptions & OCR
   prescriptions: {
+    scan: (file: File) => {
+      const formData = new FormData();
+      formData.append("file", file);
+      return apiFetch<{ status: string; ocr_status: string; extracted_text?: string; detected_medicines?: string[]; ocr_confidence?: number }>(
+        "/api/prescriptions/scan",
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+    },
     upload: (file: File) => {
       const formData = new FormData();
       formData.append("file", file);
@@ -320,7 +350,7 @@ export const api = {
   // Orders & Lifecycle
   orders: {
     list: () => apiFetch<{ status: string; orders: Order[] }>("/api/orders"),
-    getById: (id: number) => apiFetch<{ status: string; order: Order }>(`/api/orders/${id}`),
+    getById: (id: number | string) => apiFetch<{ status: string; order: Record<string, unknown> }>(`/api/orders/${id}`),
     create: (payload: { delivery_address: string; prescription_id?: number; payment_method?: string }) =>
       apiFetch<{ status: string; order_id: number; order_number: string; total_amount: number; order?: Order }>("/api/orders", {
         method: "POST",
@@ -337,6 +367,8 @@ export const api = {
   pharmacy: {
     getPendingOrders: () => apiFetch<{ status: string; orders: Order[] }>("/api/pharmacy/orders"),
     getOrders: () => apiFetch<{ status: string; orders: Order[] }>("/api/pharmacy/orders"),
+    acceptOrder: (orderId: number | string) =>
+      apiFetch<{ status: string; message?: string }>(`/api/pharmacy/orders/${orderId}/accept`, { method: "POST" }),
     packOrder: (orderId: number | string) =>
       apiFetch<{ status: string }>(`/api/pharmacy/orders/${orderId}/pack`, { method: "POST" }),
     dispatchOrder: (orderId: number | string, coldChainBatch?: string) =>
@@ -344,34 +376,79 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ cold_chain_batch: coldChainBatch || "CC-2026-N8" }),
       }),
+    confirmPickup: (orderId: number | string) =>
+      apiFetch<{ status: string; message: string }>(`/api/pharmacy/orders/${orderId}/confirm-pickup`, { method: "POST" }),
+    rejectOrder: (orderId: number | string, reason?: string) =>
+      apiFetch<{ status: string; message?: string }>(`/api/pharmacy/orders/${orderId}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason: reason || "Rejected by pharmacy" }),
+      }),
     getInventory: () =>
-      apiFetch<{ status: string; inventory: Array<{ medicine_id: number; name: string; stock_quantity: number; unit_price: number }> }>(
-        "/api/pharmacy/inventory"
-      ),
+      apiFetch<{
+        status: string;
+        inventory: Array<{
+          medicine_id: number;
+          name: string;
+          generic_name?: string;
+          category?: string;
+          stock_quantity: number;
+          unit_price: number;
+          is_available?: number;
+        }>;
+      }>("/api/pharmacy/inventory"),
+    updateInventory: (medicineId: number, payload: { stock_quantity?: number; is_available?: boolean; unit_price?: number }) =>
+      apiFetch<{ status: string }>(`/api/pharmacy/inventory/${medicineId}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
   },
 
   // Delivery Logistics
   delivery: {
+    getDashboard: () =>
+      apiFetch<{
+        status: string;
+        available_orders: Array<Record<string, unknown>>;
+        active_orders: Array<Record<string, unknown>>;
+        completed_deliveries: Array<Record<string, unknown>>;
+        rejected_orders: Array<Record<string, unknown>>;
+        earnings: {
+          payout_rate: number;
+          today: number;
+          week: number;
+          month: number;
+          total_earnings: number;
+          total_deliveries: number;
+          pending_payout: number;
+          paid_payout: number;
+          history: Array<Record<string, unknown>>;
+        };
+      }>("/api/delivery/dashboard"),
     getAvailableRuns: async () => {
       const res = await apiFetch<Record<string, unknown>>("/api/delivery/available");
       const list = ((res.orders || res.available_orders || []) as unknown) as Order[];
       return { status: (res.status as string) || "success", orders: list };
     },
     acceptRun: (orderId: number | string) =>
-      apiFetch<{ status: string }>(`/api/delivery/orders/${orderId}/accept`, { method: "POST" }),
+      apiFetch<{ status: string; message?: string; order?: Record<string, unknown> }>(`/api/delivery/orders/${orderId}/accept`, { method: "POST" }),
+    rejectRun: (orderId: number | string, reason?: string) =>
+      apiFetch<{ status: string; message: string }>(`/api/delivery/orders/${orderId}/reject`, {
+        method: "POST",
+        body: JSON.stringify({ reason: reason || "Declined by delivery partner" }),
+      }),
     pickup: (orderId: number | string) =>
       apiFetch<{ status: string; message: string }>(`/api/delivery/orders/${orderId}/pickup`, { method: "POST" }),
     markInTransit: (orderId: number | string) =>
       apiFetch<{ status: string; message: string }>(`/api/delivery/orders/${orderId}/in-transit`, { method: "POST" }),
+    completeDelivery: (orderId: number | string, proof?: string) =>
+      apiFetch<{ status: string; message: string; payout_amount: number }>(`/api/delivery/orders/${orderId}/complete`, {
+        method: "POST",
+        body: JSON.stringify({ proof: proof || "Delivered to customer" }),
+      }),
     updateLocation: (latitude: number, longitude: number) =>
       apiFetch<{ status: string; location: { latitude: number; longitude: number } }>("/api/delivery/location", {
         method: "POST",
         body: JSON.stringify({ latitude, longitude }),
-      }),
-    verifyHandoff: (orderId: number | string, otp: string) =>
-      apiFetch<{ status: string; message: string }>(`/api/delivery/orders/${orderId}/verify-otp`, {
-        method: "POST",
-        body: JSON.stringify({ otp }),
       }),
   },
 
@@ -412,11 +489,85 @@ export const api = {
           low_stock_alerts?: number;
           hourly_fulfillment?: Array<{ hour: string; orders: number; avgMins: number }>;
           category_savings?: Array<{ category: string; savingsPct: number; brandedPrice: number; genericPrice: number }>;
+          [key: string]: unknown;
         };
+        pharmacy_performance: Array<{ id: number; name: string; status: string; orders_count: number; sales_amount: number }>;
+        recent_orders: Array<Record<string, unknown>>;
         recent_activity: Array<{ id: number; action: string; timestamp: string; details: string }>;
         low_stock?: Array<{ id: number; name: string; generic_name: string; stock: number; minThreshold: number; pharmacy: string; status: string }>;
         hourly_fulfillment?: Array<{ hour: string; orders: number; avgMins: number }>;
         category_savings?: Array<{ category: string; savingsPct: number; brandedPrice: number; genericPrice: number }>;
       }>(timeframe && timeframe !== "all" ? `/api/admin/analytics?timeframe=${encodeURIComponent(timeframe)}` : "/api/admin/analytics"),
+    getPharmacies: () =>
+      apiFetch<{ status: string; pharmacies: Array<Record<string, unknown>> }>("/api/admin/pharmacies"),
+    createPharmacy: (payload: {
+      name: string;
+      address: string;
+      city?: string;
+      pincode?: string;
+      phone: string;
+      email: string;
+      license_number?: string;
+      password: string;
+    }) =>
+      apiFetch<{ status: string; message: string; pharmacy: Record<string, unknown> }>("/api/admin/pharmacies", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    updatePharmacyStatus: (pharmacyId: number, status: "approved" | "suspended" | "pending" | "rejected") =>
+      apiFetch<{ status: string; message: string }>(`/api/admin/pharmacies/${pharmacyId}/status`, {
+        method: "PUT",
+        body: JSON.stringify({ status }),
+      }),
+    resetPharmacyPassword: (pharmacyId: number, password: string) =>
+      apiFetch<{ status: string; message: string }>(`/api/admin/pharmacies/${pharmacyId}/reset-password`, {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      }),
+    getDeliveryPartners: () =>
+      apiFetch<{ status: string; delivery_partners: Array<Record<string, unknown>> }>("/api/admin/delivery-partners"),
+    createDeliveryPartner: (payload: {
+      full_name: string;
+      email: string;
+      phone: string;
+      vehicle_type: string;
+      vehicle_number: string;
+      driving_license: string;
+      password: string;
+      status?: "approved" | "pending";
+    }) =>
+      apiFetch<{ status: string; message: string; user_id: number; delivery_status: string }>(
+        "/api/admin/delivery-partners",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    updateDeliveryPartnerStatus: (userId: number, status: "approved" | "suspended" | "pending") =>
+      apiFetch<{ status: string; message: string }>(`/api/admin/delivery-partners/${userId}/status`, {
+        method: "PUT",
+        body: JSON.stringify({ status }),
+      }),
+    resetDeliveryPartnerPassword: (userId: number, password: string) =>
+      apiFetch<{ status: string; message: string }>(`/api/admin/delivery-partners/${userId}/reset-password`, {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      }),
+    updatePayoutRate: (delivery_payout_rate: number) =>
+      apiFetch<{ status: string; delivery_payout_rate: number }>("/api/admin/settings/payout-rate", {
+        method: "PUT",
+        body: JSON.stringify({ delivery_payout_rate }),
+      }),
+    getOrders: (status?: string) =>
+      apiFetch<{ status: string; orders: Array<Record<string, unknown>> }>(
+        status ? `/api/admin/orders?status=${encodeURIComponent(status)}` : "/api/admin/orders"
+      ),
+    interveneOrder: (orderId: string, target_status: string, reason: string) =>
+      apiFetch<{ status: string; message: string; order: Record<string, unknown> }>(`/api/admin/orders/${orderId}/intervene`, {
+        method: "POST",
+        body: JSON.stringify({ target_status, reason }),
+      }),
+    getAuditLogs: () =>
+      apiFetch<{ status: string; audit_logs: Array<Record<string, unknown>>; logs: Array<Record<string, unknown>> }>("/api/admin/audit-logs"),
   },
 };

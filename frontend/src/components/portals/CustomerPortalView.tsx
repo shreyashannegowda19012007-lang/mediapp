@@ -23,6 +23,8 @@ import {
 import { api, Medicine, GenericAlternative } from "@/lib/api";
 import { useAuthStore } from "@/store/useAuthStore";
 import { useCartStore } from "@/store/useCartStore";
+import { useRealtimeSync, RealtimeEvent } from "@/lib/useRealtimeSync";
+import { Package, Clock, X } from "lucide-react";
 
 interface TriageOutput {
   condition?: string;
@@ -54,7 +56,11 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   const { user, login, logout, fetchSession } = useAuthStore();
   const { cart, addItem, fetchCart } = useCartStore();
 
-  const [activeTab, setActiveTab] = useState<"search" | "scanner" | "ailment">("search");
+  const [activeTab, setActiveTab] = useState<"search" | "scanner" | "ailment" | "orders">("search");
+  const [orders, setOrders] = useState<Array<Record<string, unknown>>>([]);
+  const [orderFilter, setOrderFilter] = useState<"current" | "completed" | "cancelled" | "rejected">("current");
+  const [selectedOrderDetail, setSelectedOrderDetail] = useState<Record<string, unknown> | null>(null);
+  const [pendingCartPrompt, setPendingCartPrompt] = useState<{ medicine_id: number; name?: string } | null>(null);
   
   // Search state
   const [searchQuery, setSearchQuery] = useState("");
@@ -77,11 +83,74 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
   const [triageResult, setTriageResult] = useState<TriageOutput | null>(null);
 
   const isAuthenticated = Boolean(user && user.email);
+  const [liveOrderNotice, setLiveOrderNotice] = useState<string | null>(null);
+
+  const fetchCustomerOrders = React.useCallback(async () => {
+    if (!isAuthenticated) return;
+    try {
+      const res = await api.orders.list();
+      setOrders((res.orders || []) as unknown as Array<Record<string, unknown>>);
+    } catch {
+      // Ignore if unauthenticated
+    }
+  }, [isAuthenticated]);
+
+  const handleOpenOrderDetail = async (orderId: string | number) => {
+    try {
+      const res = await api.orders.getById(orderId);
+      setSelectedOrderDetail(res.order);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleAddToCart = async (medicineId: number, medicineName?: string) => {
+    if (!isAuthenticated) {
+      if (typeof window !== "undefined") {
+        localStorage.setItem(
+          "mediapp_pending_cart_action",
+          JSON.stringify({ medicine_id: medicineId, quantity: 1, name: medicineName || "Medicine" })
+        );
+      }
+      setPendingCartPrompt({ medicine_id: medicineId, name: medicineName });
+      return;
+    }
+    await addItem(medicineId, 1);
+    setLiveOrderNotice(`Added ${medicineName || "medicine"} to your cart.`);
+  };
+
+  useRealtimeSync({
+    enabled: isAuthenticated,
+    onEvent: (ev: RealtimeEvent) => {
+      const oid = ev.order_id ? `#${ev.order_id}` : "";
+      const map: Record<string, string> = {
+        "order.created": `Order ${oid} placed successfully.`,
+        "order.accepted": `Order ${oid} accepted by pharmacy.`,
+        "order.packed": `Order ${oid} has been packed.`,
+        "order.ready_for_pickup": `Order ${oid} is Ready for Pickup.`,
+        "order.assigned": `Order ${oid} assigned to delivery partner — Out for Delivery.`,
+        "order.out_for_delivery": `Order ${oid} is Out for Delivery!`,
+        "order.picked_up": `Order ${oid} picked up from pharmacy.`,
+        "order.delivered": `Order ${oid} has been Delivered.`,
+        "order.rejected": `Order ${oid} was rejected by pharmacy.`,
+        "order.cancelled": `Order ${oid} was cancelled.`,
+      };
+      if (map[ev.event_type]) {
+        setLiveOrderNotice(map[ev.event_type]);
+      }
+    },
+    onSync: () => {
+      void fetchCart();
+      void fetchCustomerOrders();
+    },
+  });
 
   useEffect(() => {
-    fetchSession();
-    fetchCart();
-  }, [fetchSession, fetchCart]);
+    if (isAuthenticated) {
+      void fetchCart();
+      void fetchCustomerOrders();
+    }
+  }, [isAuthenticated, fetchCart, fetchCustomerOrders]);
 
   // Handle Search & Category Filtering
   useEffect(() => {
@@ -190,7 +259,9 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
         throw new Error("No prescription document selected.");
       }
 
-      const res = await api.prescriptions.upload(targetFile);
+      const res = isAuthenticated
+        ? await api.prescriptions.upload(targetFile)
+        : await api.prescriptions.scan(targetFile);
       const detected = res.detected_medicines || [];
 
       if (detected.length > 0) {
@@ -385,6 +456,14 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
 
       {/* Main Container */}
       <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10 flex flex-col items-center">
+        {liveOrderNotice && (
+          <div className="w-full mb-5 px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-semibold flex items-center justify-between">
+            <span>{liveOrderNotice}</span>
+            <button onClick={() => setLiveOrderNotice(null)} className="text-emerald-400 hover:text-white ml-3 cursor-pointer">
+              Dismiss
+            </button>
+          </div>
+        )}
         {/* Title & Subtitle */}
         <div className="text-center mb-8">
           <div className="inline-flex items-center gap-2 text-2xl sm:text-3xl font-extrabold text-white tracking-tight mb-2">
@@ -435,6 +514,23 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
               <Sparkles className="h-4 w-4" />
               <span>AI Ailment Specialist</span>
               {activeTab === "ailment" && (
+                <span className="absolute bottom-[-17px] left-0 right-0 h-0.5 bg-cyan-400 rounded-full" />
+              )}
+            </button>
+
+            <button
+              id="tab-customer-orders"
+              onClick={() => {
+                setActiveTab("orders");
+                void fetchCustomerOrders();
+              }}
+              className={`relative pb-2 px-3 sm:px-4 text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === "orders" ? "text-cyan-400" : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Package className="h-4 w-4" />
+              <span>My Orders {orders.length > 0 ? `(${orders.length})` : ""}</span>
+              {activeTab === "orders" && (
                 <span className="absolute bottom-[-17px] left-0 right-0 h-0.5 bg-cyan-400 rounded-full" />
               )}
             </button>
@@ -559,7 +655,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
 
                           <div className="flex items-center gap-2 shrink-0">
                             <button
-                              onClick={() => addItem(medicine.id, 1)}
+                              onClick={() => void handleAddToCart(medicine.id, medicine.name)}
                               className="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 text-xs font-bold transition-all cursor-pointer flex items-center gap-1"
                             >
                               <Plus className="h-3.5 w-3.5" />
@@ -727,7 +823,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                           <div className="text-slate-400 text-[11px]">{m.generic_name} · ₹{(m.unit_price || m.mrp || 50).toFixed(2)}</div>
                         </div>
                         <button
-                          onClick={() => addItem(m.id, 1)}
+                          onClick={() => void handleAddToCart(m.id, m.name)}
                           className="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer flex items-center gap-1"
                         >
                           <Plus className="h-3 w-3" />
@@ -871,7 +967,7 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
                                   </div>
                                 </div>
                                 <button
-                                  onClick={() => addItem(rec.id, 1)}
+                                  onClick={() => void handleAddToCart(rec.id, rec.name)}
                                   className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-[11px] shrink-0 cursor-pointer transition-colors"
                                 >
                                   Add
@@ -893,8 +989,182 @@ export function CustomerPortalView({ onBackToPortals, onOpenCart }: CustomerPort
               )}
             </div>
           )}
+
+          {/* TAB 4: My Orders */}
+          {activeTab === "orders" && (
+            <div className="space-y-5">
+              {!isAuthenticated ? (
+                <div className="p-8 rounded-2xl bg-[#0e1626] border border-slate-800 text-center space-y-3">
+                  <Package className="h-10 w-10 text-cyan-400 mx-auto" />
+                  <h3 className="text-base font-bold text-white">Sign in to view your orders</h3>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">
+                    Track live pharmacy preparation, delivery partner assignment, and complete order history with your Google account.
+                  </p>
+                  <button
+                    onClick={handleGoogleSignIn}
+                    className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Continue with Google
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        { id: "current", label: "Current Orders" },
+                        { id: "completed", label: "Completed Orders" },
+                        { id: "cancelled", label: "Cancelled Orders" },
+                        { id: "rejected", label: "Rejected Orders" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        onClick={() => setOrderFilter(f.id)}
+                        className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
+                          orderFilter === f.id
+                            ? "bg-cyan-500 text-slate-950 font-bold"
+                            : "bg-slate-900 border border-slate-800 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {(() => {
+                    const filtered = orders.filter((o) => {
+                      const st = String(o.order_status || o.status || "");
+                      const reason = String(o.cancellation_reason || "").toLowerCase();
+                      if (orderFilter === "completed") return st === "DELIVERED";
+                      if (orderFilter === "rejected") return st === "DELIVERY_FAILED" || (st === "CANCELLED" && reason.includes("reject"));
+                      if (orderFilter === "cancelled") return st === "CANCELLED" && !reason.includes("reject");
+                      return !["DELIVERED", "CANCELLED", "DELIVERY_FAILED"].includes(st);
+                    });
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="p-8 rounded-2xl bg-[#0e1626] border border-slate-800 text-center text-xs text-slate-400">
+                          No orders in this category.
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="space-y-3">
+                        {filtered.map((o) => {
+                          const st = String(o.order_status || o.status || "");
+                          const displayStatus = st === "DELIVERY_ASSIGNED" ? "Out for Delivery" : st.replace(/_/g, " ");
+                          return (
+                            <div
+                              key={String(o.id)}
+                              className="p-4 rounded-xl bg-[#0e1626] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2.5">
+                                  <span className="font-mono font-bold text-xs text-cyan-400">{String(o.id)}</span>
+                                  <span className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/30 text-sky-300 text-[11px] font-semibold">
+                                    {displayStatus}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-slate-300">
+                                  {String(o.pharmacy_name || "Partner Pharmacy")} • Total: <strong>₹{Number(o.total_amount || 0).toFixed(2)}</strong>
+                                </p>
+                                <p className="text-[11px] text-slate-500 flex items-center gap-1">
+                                  <Clock className="h-3 w-3" /> {String(o.created_at || "")}
+                                </p>
+                              </div>
+                              <button
+                                onClick={() => void handleOpenOrderDetail(String(o.id))}
+                                className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-white cursor-pointer"
+                              >
+                                View Details & Timeline
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {selectedOrderDetail && (
+                    <div className="p-5 rounded-2xl bg-[#0c1424] border border-cyan-500/30 space-y-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-bold text-white">Order #{String(selectedOrderDetail.id)} Details</h4>
+                        <button onClick={() => setSelectedOrderDetail(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <p className="text-slate-300">
+                        <strong>Pharmacy:</strong> {String(selectedOrderDetail.pharmacy_name || "")} ({String(selectedOrderDetail.pharmacy_address || "")})
+                      </p>
+                      {Boolean(selectedOrderDetail.delivery_person_name) && (
+                        <p className="text-emerald-400">
+                          <strong>Delivery Partner:</strong> {String(selectedOrderDetail.delivery_person_name)}
+                        </p>
+                      )}
+                      <div>
+                        <p className="text-slate-400 font-semibold mb-1">Items & Price Breakdown:</p>
+                        <ul className="space-y-1 text-slate-300">
+                          {((selectedOrderDetail.items as Array<Record<string, unknown>>) || []).map((it, idx) => (
+                            <li key={idx} className="flex justify-between">
+                              <span>{String(it.medicine_name_snapshot)} x{String(it.quantity)}</span>
+                              <span>₹{Number(it.total_price || 0).toFixed(2)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                        <p className="mt-2 pt-2 border-t border-slate-800 font-bold text-white flex justify-between">
+                          <span>Total (incl. tax & delivery)</span>
+                          <span>₹{Number(selectedOrderDetail.total_amount || 0).toFixed(2)}</span>
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-slate-400 font-semibold mb-1">Status History:</p>
+                        <ul className="space-y-1 text-[11px] text-slate-300">
+                          {((selectedOrderDetail.timeline as Array<Record<string, unknown>>) || []).map((h, idx) => (
+                            <li key={idx}>
+                              <span className="text-cyan-300 font-semibold">{String(h.to_status)}</span> — {String(h.notes || "")} ({String(h.created_at || "")})
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
         </div>
       </main>
+
+      {/* Google Sign-In Prompt for Unauthenticated Add-to-Cart */}
+      {pendingCartPrompt && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="max-w-sm w-full bg-[#0c1220] border border-slate-800 rounded-2xl p-6 text-center space-y-4 shadow-2xl">
+            <ShieldCheck className="h-10 w-10 text-cyan-400 mx-auto" />
+            <h3 className="text-base font-bold text-white">Sign in with Google to Add to Cart</h3>
+            <p className="text-xs text-slate-400">
+              Sign in with Google to save <strong className="text-slate-200">{pendingCartPrompt.name || "this medicine"}</strong> to your cart and continue to checkout.
+            </p>
+            <div className="flex flex-col gap-2">
+              <button
+                id="btn-pending-cart-google-signin"
+                onClick={handleGoogleSignIn}
+                className="w-full py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold cursor-pointer"
+              >
+                Continue with Google
+              </button>
+              <button
+                onClick={() => {
+                  if (typeof window !== "undefined") localStorage.removeItem("mediapp_pending_cart_action");
+                  setPendingCartPrompt(null);
+                }}
+                className="w-full py-2 px-4 rounded-xl bg-slate-900 border border-slate-700 text-slate-300 text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fixed Bottom-Left Navigation Pill */}
       <button

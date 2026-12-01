@@ -183,19 +183,15 @@ export function OrderTrackingTimeline() {
   };
 
   const handleVerifyOtp = async () => {
-    if (!selectedOrder || !otpInput.trim()) {
-      setActionError("Please enter patient OTP.");
-      setTimeout(() => setActionError(null), 3000);
-      return;
-    }
+    if (!selectedOrder) return;
     try {
       setIsVerifying(true);
-      await api.delivery.verifyHandoff(selectedOrder.id, otpInput);
-      setActionSuccess("Patient OTP Verified! Cold-chain delivery marked complete.");
+      await api.delivery.completeDelivery(selectedOrder.id, otpInput.trim() || "Delivered to customer");
+      setActionSuccess("Cold-chain delivery marked complete.");
       setOtpInput("");
       await reloadOrders();
     } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : "OTP Verification failed");
+      setActionError(err instanceof Error ? err.message : "Delivery completion failed");
       setTimeout(() => setActionError(null), 4000);
     } finally {
       setIsVerifying(false);

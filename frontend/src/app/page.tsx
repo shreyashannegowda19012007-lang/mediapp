@@ -68,9 +68,22 @@ export default function Home() {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
-    // Restore authenticated session and persistent cart concurrently
-    fetchSession().finally(() => {
-      fetchCart();
+    // Restore authenticated session and replay any pending add-to-cart action exactly once
+    fetchSession().finally(async () => {
+      await fetchCart();
+      const currentUser = useAuthStore.getState().user;
+      const pendingRaw = localStorage.getItem("mediapp_pending_cart_action");
+      if (currentUser && pendingRaw) {
+        localStorage.removeItem("mediapp_pending_cart_action");
+        try {
+          const pending = JSON.parse(pendingRaw);
+          if (pending && typeof pending.medicine_id === "number") {
+            await useCartStore.getState().addItem(pending.medicine_id, pending.quantity || 1);
+          }
+        } catch {
+          // Ignore malformed pending cart action
+        }
+      }
     });
   }, [fetchSession, fetchCart]);
 
@@ -131,12 +144,12 @@ export default function Home() {
 
       {/* 4. Admin Portal (Live Feed, Stats, Partner Pharmacies List & Management) - Auth Protected */}
       {currentPortal === "admin" && (
-        isAdminAuthorized ? (
+        isAdminAuthorized || !user ? (
           <AdminPortalView onBackToPortals={handleBackToPortals} />
         ) : (
           <AccessRestricted
             attemptedTab="Hospital Administrator"
-            currentRole={user?.role || "customer"}
+            currentRole={user.role}
             onResetToDefault={handleBackToPortals}
             onOpenRoleModal={() => setShowAuthModal(true)}
           />

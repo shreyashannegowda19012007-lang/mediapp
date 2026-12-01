@@ -3,6 +3,7 @@ Authentication API Routes for MediApp.
 Handles email/password login, customer registration, role switching,
 demo role authentication, Google OAuth flow, and sessions.
 """
+import time
 from flask import Blueprint, request, jsonify, session, redirect
 from app.services.auth_service import (
     AuthService, set_user_session, clear_user_session, login_required, get_user_from_request
@@ -11,6 +12,10 @@ from app.config import Config
 from app.database import query_db, get_db
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+
+_LOGIN_ATTEMPT_LOG: dict[str, list[float]] = {}
+_MAX_LOGIN_ATTEMPTS = 15
+_LOGIN_WINDOW_SECONDS = 300
 
 @auth_bp.route("/register", methods=["POST"])
 def register():
@@ -65,16 +70,25 @@ def login():
     Returns 401 for invalid credentials and 403 for deactivated/pending/suspended accounts.
     """
     data = request.get_json() or {}
-    email = data.get("email", "").strip()
+    email = (data.get("email") or data.get("username") or "").strip()
     password = data.get("password", "")
     
     if not email or not password:
         return jsonify({"error": "Email and password are required."}), 400
+
+    rate_key = f"{request.remote_addr or 'local'}:{email.lower()}"
+    now_ts = time.time()
+    recent_failures = [t for t in _LOGIN_ATTEMPT_LOG.get(rate_key, []) if now_ts - t < _LOGIN_WINDOW_SECONDS]
+    if len(recent_failures) >= _MAX_LOGIN_ATTEMPTS:
+        return jsonify({"error": "Too many failed login attempts. Please wait 5 minutes and try again."}), 429
         
     try:
         user = AuthService.authenticate_credentials(email, password)
         if not user:
+            recent_failures.append(now_ts)
+            _LOGIN_ATTEMPT_LOG[rate_key] = recent_failures
             return jsonify({"error": "Invalid email or password."}), 401
+        _LOGIN_ATTEMPT_LOG.pop(rate_key, None)
 
         set_user_session(user)
         token = AuthService.create_auth_token(user["id"])
@@ -97,6 +111,95 @@ def login():
         return jsonify({"error": str(pe)}), 403
     except Exception as e:
         return jsonify({"error": f"Login failed: {str(e)}"}), 500
+
+
+@auth_bp.route("/pharmacies", methods=["GET"])
+def list_registered_pharmacies_for_login():
+    """Returns registered active pharmacies for the Pharmacy Partner Login selector (no secrets)."""
+    pharmacies = query_db(
+        """
+        SELECT id, name, address, city, pincode
+        FROM pharmacies
+        WHERE status = 'approved'
+        ORDER BY id ASC
+        """
+    )
+    return jsonify({"status": "success", "pharmacies": [dict(p) for p in pharmacies]})
+
+
+@auth_bp.route("/pharmacy-login", methods=["POST"])
+def pharmacy_login():
+    """Authenticates a pharmacy partner by selected pharmacy_id and its assigned password."""
+    data = request.get_json() or {}
+    pharmacy_id = data.get("pharmacy_id")
+    password = data.get("password") or ""
+
+    if not pharmacy_id or not password:
+        return jsonify({"error": "Pharmacy selection and password are required."}), 400
+
+    try:
+        pid = int(pharmacy_id)
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid pharmacy ID."}), 400
+
+    rate_key = f"{request.remote_addr or 'local'}:pharm:{pid}"
+    now_ts = time.time()
+    recent_failures = [t for t in _LOGIN_ATTEMPT_LOG.get(rate_key, []) if now_ts - t < _LOGIN_WINDOW_SECONDS]
+    if len(recent_failures) >= _MAX_LOGIN_ATTEMPTS:
+        return jsonify({"error": "Too many failed login attempts. Please wait 5 minutes."}), 429
+
+    pharm = query_db("SELECT id, name, address, city, status FROM pharmacies WHERE id = ?", (pid,), one=True)
+    if not pharm:
+        return jsonify({"error": "Selected pharmacy was not found."}), 404
+    if pharm["status"] != "approved":
+        return jsonify({"error": f"Pharmacy '{pharm['name']}' is currently '{pharm['status']}' and cannot log in."}), 403
+
+    staff_users = query_db(
+        """
+        SELECT u.*
+        FROM pharmacy_staff ps
+        JOIN users u ON ps.user_id = u.id
+        WHERE ps.pharmacy_id = ? AND u.role = 'pharmacy'
+        ORDER BY ps.id ASC
+        """,
+        (pid,),
+    )
+
+    matched_user = None
+    for u in staff_users:
+        if u["password_hash"] and AuthService.verify_password(password, u["password_hash"]):
+            matched_user = dict(u)
+            break
+
+    if not matched_user:
+        recent_failures.append(now_ts)
+        _LOGIN_ATTEMPT_LOG[rate_key] = recent_failures
+        return jsonify({"error": "Invalid password for selected pharmacy."}), 401
+
+    if not matched_user["is_active"]:
+        return jsonify({"error": "This pharmacy account has been deactivated."}), 403
+
+    _LOGIN_ATTEMPT_LOG.pop(rate_key, None)
+    set_user_session(matched_user, auth_provider="password")
+    session["pharmacy_id"] = pharm["id"]
+    token = AuthService.create_auth_token(matched_user["id"], auth_provider="password")
+
+    return jsonify({
+        "status": "success",
+        "message": f"Authenticated for {pharm['name']}.",
+        "token": token,
+        "user": {
+            "id": matched_user["id"],
+            "email": matched_user["email"],
+            "full_name": matched_user["full_name"],
+            "role": "pharmacy",
+            "pharmacy_id": pharm["id"],
+            "pharmacy_name": pharm["name"],
+            "authorized_roles": AuthService.get_authorized_roles(matched_user["id"]),
+            "auth_provider": "password",
+        },
+        "pharmacy": dict(pharm),
+    })
 
 @auth_bp.route("/switch-role", methods=["POST"])
 @login_required
@@ -161,6 +264,8 @@ def demo_login():
                 "auth_provider": "demo"
             }
         })
+    except PermissionError as pe:
+        return jsonify({"error": str(pe)}), 403
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 
@@ -233,6 +338,8 @@ def google_auth_url():
             
         url, state = AuthService.get_google_auth_url(redirect_origin=origin, target_role=role)
         return jsonify({"status": "success", "url": url, "state": state})
+    except PermissionError as pe:
+        return jsonify({"error": str(pe)}), 403
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 

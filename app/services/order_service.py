@@ -60,16 +60,18 @@ class OrderStateMachine:
             }
         },
         "DELIVERY_ASSIGNED": {
-            "allowed_next": ["PICKED_UP", "CANCELLED"],
+            "allowed_next": ["PICKED_UP", "DELIVERED", "CANCELLED"],
             "permitted_roles": {
-                "PICKED_UP": ["delivery", "admin"],
+                "PICKED_UP": ["delivery", "pharmacy", "admin"],
+                "DELIVERED": ["delivery", "admin"],
                 "CANCELLED": ["delivery", "pharmacy", "admin"]
             }
         },
         "PICKED_UP": {
-            "allowed_next": ["IN_TRANSIT", "DELIVERY_FAILED"],
+            "allowed_next": ["IN_TRANSIT", "DELIVERED", "DELIVERY_FAILED"],
             "permitted_roles": {
                 "IN_TRANSIT": ["delivery", "admin"],
+                "DELIVERED": ["delivery", "admin"],
                 "DELIVERY_FAILED": ["delivery", "admin"]
             }
         },
@@ -267,6 +269,16 @@ class OrderService:
                 VALUES (?, NULL, ?, ?, 'customer', 'Order placed successfully')
             """, (order_id, initial_status, customer_id))
 
+            from app.services.realtime_service import RealtimeService
+            RealtimeService.emit_event(
+                "order.created",
+                order_id=order_id,
+                pharmacy_id=pharmacy_id,
+                customer_id=customer_id,
+                payload={"order_id": order_id, "order_status": initial_status, "total_amount": totals["total"]},
+                conn=managed_conn,
+            )
+
         return cls.get_order_details(order_id, managed_conn)
 
     @classmethod
@@ -360,6 +372,29 @@ class OrderService:
                 INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, role, notes)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (order_id, current_status, target_status, user_id, user_role, notes))
+
+            event_map = {
+                "ACCEPTED": "order.accepted",
+                "PREPARING": "order.packed",
+                "READY_FOR_PICKUP": "order.ready_for_pickup",
+                "DELIVERY_ASSIGNED": "order.assigned",
+                "PICKED_UP": "order.picked_up",
+                "IN_TRANSIT": "order.out_for_delivery",
+                "DELIVERED": "order.delivered",
+                "CANCELLED": "order.rejected" if user_role == "pharmacy" else "order.cancelled",
+            }
+            ev_type = event_map.get(target_status)
+            if ev_type:
+                from app.services.realtime_service import RealtimeService
+                RealtimeService.emit_event(
+                    ev_type,
+                    order_id=order_id,
+                    pharmacy_id=order["pharmacy_id"],
+                    customer_id=order["customer_id"],
+                    delivery_person_id=order["delivery_person_id"],
+                    payload={"order_id": order_id, "order_status": target_status, "from_status": current_status, "notes": notes},
+                    conn=managed_conn,
+                )
 
         return cls.get_order_details(order_id, managed_conn)
 

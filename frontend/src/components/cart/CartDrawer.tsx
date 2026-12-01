@@ -21,6 +21,13 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
   const [selectedRxId, setSelectedRxId] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [orderSuccess, setOrderSuccess] = useState<string | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<{
+    id: string | number;
+    items: Array<{ name: string; quantity: number; unit_price: number; line_total: number }>;
+    total: number;
+    address: string;
+    status: string;
+  } | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
   const items = cart?.items || [];
@@ -118,13 +125,22 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
         });
       }
 
-      setOrderSuccess(orderNum);
+      const snapshotItems = items.map((i) => ({
+        name: i.name,
+        quantity: i.quantity,
+        unit_price: i.unit_price,
+        line_total: i.line_total,
+      }));
+      setConfirmedOrder({
+        id: res.order?.id || orderNum,
+        items: snapshotItems,
+        total: res.total_amount ?? res.order?.total_amount ?? pricing.total,
+        address: address.trim(),
+        status: res.order?.order_status || res.order?.status || "PLACED",
+      });
+      setOrderSuccess(String(res.order?.id || orderNum));
       await clearCart();
       if (onOrderPlaced) onOrderPlaced(orderId);
-      setTimeout(() => {
-        setOrderSuccess(null);
-        setIsOpen(false);
-      }, 2500);
     } catch (err: unknown) {
       setCheckoutError(err instanceof Error ? err.message : "Checkout failed");
       setTimeout(() => setCheckoutError(null), 4000);
@@ -173,20 +189,45 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
           {/* Body Content */}
           <div className="flex-1 overflow-y-auto p-6 space-y-4">
             {orderSuccess ? (
-              <div className="p-6 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-center space-y-3 my-12">
-                <ShieldCheck className="h-12 w-12 text-emerald-500 mx-auto" />
-                <h3 className="text-lg font-bold text-emerald-800 dark:text-emerald-300">
-                  Order Successfully Dispatched!
-                </h3>
-                <p className="text-xs text-emerald-700 dark:text-emerald-400">
-                  Order Reference: <strong>{orderSuccess}</strong>. Pharmacist review and cold-chain pack scheduled.
-                </p>
-                <div className="pt-2">
+              <div className="p-6 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-4 my-4">
+                <div className="text-center space-y-2">
+                  <ShieldCheck className="h-12 w-12 text-emerald-500 mx-auto" />
+                  <h3 className="text-lg font-bold text-emerald-800 dark:text-emerald-300">
+                    Order Confirmed!
+                  </h3>
+                  <p className="text-xs text-emerald-700 dark:text-emerald-400">
+                    Order ID: <strong className="font-mono">{orderSuccess}</strong> • Status:{" "}
+                    <strong>{confirmedOrder?.status || "PLACED"}</strong>
+                  </p>
+                </div>
+
+                {confirmedOrder && (
+                  <div className="text-left text-xs space-y-2 border-t border-emerald-500/20 pt-3">
+                    <p className="text-slate-600 dark:text-slate-300">
+                      <strong>Delivery Address:</strong> {confirmedOrder.address}
+                    </p>
+                    <ul className="space-y-1 text-slate-600 dark:text-slate-300">
+                      {confirmedOrder.items.map((it, idx) => (
+                        <li key={idx} className="flex justify-between">
+                          <span>{it.name} x{it.quantity} (@ ₹{it.unit_price})</span>
+                          <span className="font-semibold">₹{it.line_total.toFixed(2)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="flex justify-between font-bold text-slate-900 dark:text-white pt-2 border-t border-emerald-500/20">
+                      <span>Total Amount</span>
+                      <span>₹{Number(confirmedOrder.total).toFixed(2)}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 text-center">
                   <button
                     id="btn-view-tracking-now"
                     type="button"
                     onClick={() => {
                       setOrderSuccess(null);
+                      setConfirmedOrder(null);
                       setIsOpen(false);
                     }}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-all cursor-pointer"

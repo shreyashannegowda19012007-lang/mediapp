@@ -122,8 +122,8 @@ def test_admin_lockout_protection(client):
     """Verifies that admin accounts cannot be suspended/deactivated."""
     # Login as Admin
     r_admin = client.post("/api/auth/login", json={
-        "email": "demo.admin@mediapp.local",
-        "password": "Admin@MediApp2026!"
+        "email": "admin@mediapp.local",
+        "password": "Admin@123"
     })
     assert r_admin.status_code == 200
 
@@ -398,7 +398,7 @@ def test_empty_prescription_file_rejected(client):
 
 def test_admin_update_nonexistent_pharmacy_404(client):
     """Verifies that updating a nonexistent pharmacy status returns 404."""
-    client.post("/api/auth/login", json={"email": "demo.admin@mediapp.local", "password": "Admin@MediApp2026!"})
+    client.post("/api/auth/login", json={"email": "admin@mediapp.local", "password": "Admin@123"})
     r = client.put("/api/admin/pharmacies/999999/status", json={"status": "approved"})
     assert r.status_code == 404
     assert "not found" in r.get_json()["error"].lower()

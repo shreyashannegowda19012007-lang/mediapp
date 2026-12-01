@@ -351,6 +351,7 @@ export function MultiRoleLoginGateway({ onLoginSuccess }: MultiRoleLoginGatewayP
               </button>
             </div>
 
+            {selectedRole !== "admin" && selectedRole !== "delivery" && (
             <div className="pt-2">
               <button
                 id={`btn-gateway-google-${selectedRole}`}
@@ -377,6 +378,7 @@ export function MultiRoleLoginGateway({ onLoginSuccess }: MultiRoleLoginGatewayP
                 <span>Continue with Google as {currentTab.label}</span>
               </button>
             </div>
+            )}
           </form>
         </div>
       </div>

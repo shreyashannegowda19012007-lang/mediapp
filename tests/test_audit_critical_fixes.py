@@ -152,95 +152,44 @@ def _create_ready_order_with_otp(app, client, google_login, otp="554433", custom
     return order_id
 
 
-def test_incorrect_otp_fails(app, client, google_login):
-    """Incorrect OTP must fail with HTTP 400."""
-    order_id = _create_ready_order_with_otp(app, client, google_login, otp="654321")
-
-    # Delivery rider attempts verification with wrong OTP
-    client.post("/api/auth/demo-login", json={"role": "delivery"})
-    res = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "999999"})
-    assert res.status_code == 400
-    assert "Invalid delivery OTP" in res.json.get("error", "")
-
-    # Clean up order so it doesn't leak into courier capacity pool
-    with app.app_context():
-        with get_db() as conn:
-            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
-
-
-def test_expired_otp_fails(app, client, google_login):
-    """Expired OTP (> 24 hours old) must fail with HTTP 400."""
-    # Set created_at to 48 hours ago
-    expired_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 48 * 3600))
-    order_id = _create_ready_order_with_otp(app, client, google_login, otp="123456", custom_time=expired_time)
-
-    client.post("/api/auth/demo-login", json={"role": "delivery"})
-    res = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "123456"})
-    assert res.status_code == 400
-    assert "expired" in res.json.get("error", "").lower()
-
-    # Clean up order so it doesn't leak into courier capacity pool
-    with app.app_context():
-        with get_db() as conn:
-            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
-
-
-def test_valid_otp_succeeds_once_and_previously_consumed_otp_fails(app, client, google_login):
-    """Valid OTP must succeed exactly once; subsequent attempts must fail (single-use guarantee)."""
+def test_delivery_completion_succeeds_without_otp_and_prevents_duplicate_payout(app, client, google_login):
+    """Part 2: Delivery completion requires NO OTP, records single earning, and rejects duplicate completion."""
     order_id = _create_ready_order_with_otp(app, client, google_login, otp="789012")
 
-    # 1. Valid OTP succeeds
+    # 1. Assigned delivery partner completes order WITHOUT OTP
     client.post("/api/auth/demo-login", json={"role": "delivery"})
-    res1 = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "789012"})
+    res1 = client.post(f"/api/delivery/orders/{order_id}/complete", json={})
     assert res1.status_code == 200
     assert res1.json.get("status") == "success"
+    assert res1.json.get("payout_amount", 0) > 0
 
-    # Verify database state: order is DELIVERED and delivery_otp is cleared (NULL)
     with app.app_context():
         with get_db() as conn:
-            row = conn.execute("SELECT order_status, delivery_otp FROM orders WHERE id = ?", (order_id,)).fetchone()
+            row = conn.execute("SELECT order_status FROM orders WHERE id = ?", (order_id,)).fetchone()
             assert row["order_status"] == "DELIVERED"
-            assert row["delivery_otp"] is None
+            payouts = conn.execute("SELECT COUNT(*) as c FROM delivery_earnings WHERE order_id = ?", (order_id,)).fetchone()
+            assert payouts["c"] == 1
 
-    # 2. Second attempt with the same OTP fails as previously consumed
-    res2 = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "789012"})
-    assert res2.status_code == 400
-    assert "previously consumed" in res2.json.get("error", "").lower()
-
-
-def test_complete_alias_requires_matching_otp(app, client, google_login):
-    order_id = _create_ready_order_with_otp(app, client, google_login, otp="321654")
-
-    missing = client.post(f"/api/delivery/orders/{order_id}/complete", json={})
-    assert missing.status_code == 400
-    assert "six-digit" in missing.json.get("error", "").lower()
-
-    wrong = client.post(f"/api/delivery/orders/{order_id}/complete", json={"otp": "000000"})
-    assert wrong.status_code == 400
-    assert "invalid delivery otp" in wrong.json.get("error", "").lower()
-
-    valid = client.post(f"/api/delivery/orders/{order_id}/complete", json={"otp": "321654"})
-    assert valid.status_code == 200
+    # 2. Second completion attempt is rejected and does NOT create duplicate payout
+    res2 = client.post(f"/api/delivery/orders/{order_id}/complete", json={})
+    assert res2.status_code == 409
+    with app.app_context():
+        with get_db() as conn:
+            payouts2 = conn.execute("SELECT COUNT(*) as c FROM delivery_earnings WHERE order_id = ?", (order_id,)).fetchone()
+            assert payouts2["c"] == 1
 
 
-def test_delivery_cannot_mark_order_delivered_without_otp(app, client, google_login):
+def test_unauthorized_user_cannot_complete_delivery(app, client, google_login):
+    """Customers and unassigned users cannot mark a delivery complete."""
     order_id = _create_ready_order_with_otp(app, client, google_login, otp="246810")
 
-    res = client.post(
-        f"/api/orders/{order_id}/transition",
-        json={"target_status": "DELIVERED"}
-    )
+    google_login(client)
+    res = client.post(f"/api/delivery/orders/{order_id}/complete", json={})
     assert res.status_code == 403
-    assert "otp" in res.json.get("error", "").lower()
 
     with app.app_context():
         with get_db() as conn:
-            row = conn.execute(
-                "SELECT order_status, delivery_otp FROM orders WHERE id = ?",
-                (order_id,)
-            ).fetchone()
-            assert row["order_status"] == "IN_TRANSIT"
-            assert row["delivery_otp"] == "246810"
+            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))
 
 
 # -----------------------------------------------------------------------------
@@ -409,23 +358,18 @@ def test_ai_ailment_missing_credentials_fails_closed(client, monkeypatch):
 # 6. Deep Edge-Case & Concurrency Testing
 # -----------------------------------------------------------------------------
 
-def test_concurrent_otp_verification_single_winner(app, client, google_login):
-    """Stress-test concurrent OTP submissions: exactly 1 must succeed and others must fail."""
+def test_concurrent_delivery_completion_single_winner(app, client, google_login):
+    """Stress-test concurrent delivery completions: exactly 1 succeeds and only 1 payout is recorded."""
     import concurrent.futures
     order_id = _create_ready_order_with_otp(app, client, google_login, otp="445566")
 
-    # Login delivery agent
-    login_res = client.post("/api/auth/demo-login", json={"role": "delivery"})
-    assert login_res.status_code == 200
-
-    def attempt_verify():
-        # Each client session makes a verification call
+    def attempt_complete():
         c = app.test_client()
         c.post("/api/auth/demo-login", json={"role": "delivery"})
-        return c.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "445566"}).status_code
+        return c.post(f"/api/delivery/orders/{order_id}/complete", json={}).status_code
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        futures = [executor.submit(attempt_verify) for _ in range(5)]
+        futures = [executor.submit(attempt_complete) for _ in range(5)]
         results = [f.result() for f in futures]
 
     successes = [code for code in results if code == 200]
@@ -433,6 +377,10 @@ def test_concurrent_otp_verification_single_winner(app, client, google_login):
 
     assert len(successes) == 1, f"Expected exactly 1 success, got {len(successes)}: {results}"
     assert len(failures) == 4, f"Expected 4 rejections, got {len(failures)}: {results}"
+    with app.app_context():
+        with get_db() as conn:
+            payouts = conn.execute("SELECT COUNT(*) as c FROM delivery_earnings WHERE order_id = ?", (order_id,)).fetchone()
+            assert payouts["c"] == 1
 
 
 def test_malformed_corrupt_prescription_image_handling(client):
@@ -448,22 +396,3 @@ def test_malformed_corrupt_prescription_image_handling(client):
     assert res.status_code in [200, 201, 400]
     if res.status_code in [200, 201]:
         assert res.json.get("detected_medicines") == []
-
-
-def test_blank_and_whitespace_otp_rejected(app, client, google_login):
-    """Blank and whitespace OTP submissions must be rejected with HTTP 400."""
-    order_id = _create_ready_order_with_otp(app, client, google_login, otp="112233")
-    client.post("/api/auth/demo-login", json={"role": "delivery"})
-
-    res_empty = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": ""})
-    assert res_empty.status_code == 400
-    assert "required" in res_empty.json.get("error", "").lower()
-
-    res_whitespace = client.post(f"/api/delivery/orders/{order_id}/verify-otp", json={"otp": "   "})
-    assert res_whitespace.status_code == 400
-    assert "required" in res_whitespace.json.get("error", "").lower()
-
-    # Clean up order so it doesn't leak into courier capacity pool
-    with app.app_context():
-        with get_db() as conn:
-            conn.execute("UPDATE orders SET order_status = 'CANCELLED' WHERE id = ?", (order_id,))

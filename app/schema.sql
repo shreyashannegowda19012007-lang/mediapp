@@ -293,3 +293,63 @@ CREATE INDEX IF NOT EXISTS idx_delivery_assignments_person ON delivery_assignmen
 CREATE INDEX IF NOT EXISTS idx_delivery_assignments_status ON delivery_assignments(status);
 
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+
+-- 18. Delivery Earnings & Payouts (Single payout per completed order)
+CREATE TABLE IF NOT EXISTS delivery_earnings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT UNIQUE NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    delivery_person_id INTEGER NOT NULL REFERENCES users(id),
+    amount REAL NOT NULL CHECK(amount >= 0),
+    payout_status TEXT NOT NULL DEFAULT 'pending' CHECK(payout_status IN ('pending', 'paid')),
+    earned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    paid_at TIMESTAMP
+);
+
+-- 19. Delivery Partner Rejections
+CREATE TABLE IF NOT EXISTS delivery_rejections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    delivery_person_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    reason TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(order_id, delivery_person_id)
+);
+
+-- 20. Platform Settings (Configurable payout rate, commission, etc.)
+CREATE TABLE IF NOT EXISTS platform_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 21. Real-Time Cross-Portal Events Log
+CREATE TABLE IF NOT EXISTS realtime_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    order_id TEXT,
+    pharmacy_id INTEGER,
+    customer_id INTEGER,
+    delivery_person_id INTEGER,
+    payload_json TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_earnings_person ON delivery_earnings(delivery_person_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_earnings_earned ON delivery_earnings(earned_at);
+CREATE INDEX IF NOT EXISTS idx_delivery_rejections_person ON delivery_rejections(delivery_person_id);
+CREATE INDEX IF NOT EXISTS idx_realtime_events_created ON realtime_events(created_at);
+
+-- Enforce Single Administrator Account Invariant at DB level
+CREATE TRIGGER IF NOT EXISTS prevent_duplicate_admin
+BEFORE INSERT ON users
+WHEN NEW.role = 'admin' AND EXISTS (SELECT 1 FROM users WHERE role = 'admin')
+BEGIN
+    SELECT RAISE(ABORT, 'Only a single administrator account is permitted.');
+END;
+
+CREATE TRIGGER IF NOT EXISTS prevent_role_promotion_to_admin
+BEFORE UPDATE OF role ON users
+WHEN NEW.role = 'admin' AND OLD.role != 'admin' AND EXISTS (SELECT 1 FROM users WHERE role = 'admin' AND id != NEW.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Cannot promote account to administrator: single administrator invariant.');
+END;

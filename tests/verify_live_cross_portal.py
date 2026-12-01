@@ -226,8 +226,8 @@ def run_e2e_verification():
     # 9. Admin Portal Verification
     admin_session = requests.Session()
     r_admin_login = admin_session.post(f"{BASE_URL}/api/auth/login", json={
-        "email": "demo.admin@mediapp.local",
-        "password": "Admin@MediApp2026!"
+        "email": "admin@mediapp.local",
+        "password": "Admin@123"
     })
     assert r_admin_login.status_code == 200, f"Admin login failed: {r_admin_login.text}"
     log(f"Admin logged in: {r_admin_login.json()['user']['email']}")

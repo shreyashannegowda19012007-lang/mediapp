@@ -148,30 +148,29 @@ class AuthService:
         Validates account activation and role-specific approval status.
         """
         clean_email = email.strip().lower()
+        if clean_email == "admin":
+            clean_email = "admin@mediapp.local"
+        elif clean_email == "delivery":
+            clean_email = "delivery@mediapp.local"
         user = query_db("SELECT * FROM users WHERE email = ?", (clean_email,), one=True)
         if not user or not user["password_hash"]:
             return None
 
         if not cls.verify_password(password, user["password_hash"]):
-            # In demo mode, also allow standard role passwords or Password@123 as fallback for local accounts
+            # Demo fallback only for seeded demo.* non-admin accounts (never bypass admin or custom pharmacy passwords)
             is_valid_demo_fallback = (
-                Config.is_demo() and 
-                (user["email"].endswith("@mediapp.local") or user["email"].startswith("demo.")) and
+                Config.is_demo() and
+                user["role"] != "admin" and
+                user["email"].startswith("demo.") and
                 password in [
                     f"{user['role'].capitalize()}@123",
                     "Password@123",
                     "Customer@123",
                     "Pharmacy@123",
                     "Delivery@123",
-                    "Admin@123",
-                    "Demo@Customer123",
-                    "Demo@Pharmacy123",
-                    "Demo@Delivery123",
-                    "Demo@Admin123",
                     "Customer@MediApp2026!",
                     "Pharmacy@MediApp2026!",
                     "Delivery@MediApp2026!",
-                    "Admin@MediApp2026!"
                 ]
             )
             if not is_valid_demo_fallback:
@@ -243,7 +242,7 @@ class AuthService:
             "customer": "demo.customer@mediapp.local",
             "pharmacy": "demo.pharmacy@mediapp.local",
             "delivery": "demo.delivery@mediapp.local",
-            "admin": "demo.admin@mediapp.local"
+            "admin": "admin@mediapp.local"
         }
         target_email = role_map.get(role)
         if not target_email:
@@ -317,6 +316,11 @@ class AuthService:
     @classmethod
     def get_google_auth_url(cls, redirect_origin: str = "http://localhost:3000", target_role: str = "customer") -> tuple[str, str]:
         """Generates Google OAuth 2.0 authorization URL with anti-CSRF state token and nonce."""
+        role_norm = (target_role or "").lower().strip()
+        if role_norm == "admin":
+            raise PermissionError("Google login is disabled for Administrator accounts. Use administrator credentials.")
+        if role_norm == "delivery":
+            raise PermissionError("Google login is disabled for Delivery Partner accounts. Use your assigned delivery credentials.")
         state = cls.generate_google_state(origin=redirect_origin, role=target_role)
         session["oauth_state"] = state
 
@@ -348,6 +352,10 @@ class AuthService:
         state_data = cls.verify_google_state(state)
         origin = state_data["origin"]
         target_role = state_data["role"]
+        if target_role == "admin":
+            raise PermissionError("Google login is disabled for Administrator accounts.")
+        if target_role == "delivery":
+            raise PermissionError("Google login is disabled for Delivery Partner accounts. Use your assigned delivery credentials.")
 
         conn = get_db()
         cur = conn.cursor()
@@ -355,8 +363,6 @@ class AuthService:
         role_email_map = {
             "customer": ("google.customer@mediapp.local", "Shreyash S M (Google Verified)", "google_demo_cust_108273"),
             "pharmacy": ("google.pharmacy@mediapp.local", "Anne Medical Pharmacist (Google)", "google_demo_pharm_209384"),
-            "delivery": ("google.delivery@mediapp.local", "Rider Shreyas (Google Delivery)", "google_demo_deliv_308475"),
-            "admin": ("google.admin@mediapp.local", "HQ Hospital Admin (Google)", "google_demo_admin_409586")
         }
         
         email, full_name, google_id = role_email_map.get(target_role, role_email_map["customer"])
@@ -408,6 +414,10 @@ class AuthService:
         state_data = cls.verify_google_state(state)
         origin = state_data["origin"]
         target_role = state_data["role"]
+        if target_role == "admin":
+            raise PermissionError("Google login is disabled for Administrator accounts.")
+        if target_role == "delivery":
+            raise PermissionError("Google login is disabled for Delivery Partner accounts. Use your assigned delivery credentials.")
 
         token_url = "https://oauth2.googleapis.com/token"
         data = {
@@ -417,17 +427,38 @@ class AuthService:
             "redirect_uri": Config.GOOGLE_REDIRECT_URI,
             "grant_type": "authorization_code"
         }
-        token_res = requests.post(token_url, data=data, timeout=10.0)
-        # Resilient font ambiguity retry: if invalid_client, swap lowercase l / uppercase I
-        if token_res.status_code != 200 and "invalid_client" in token_res.text:
-            alt_secret = (
-                Config.GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
-                if "Joxltnbws" in Config.GOOGLE_CLIENT_SECRET
-                else Config.GOOGLE_CLIENT_SECRET.replace("JoxItnbws", "Joxltnbws")
-            )
-            if alt_secret != Config.GOOGLE_CLIENT_SECRET:
-                data["client_secret"] = alt_secret
-                token_res = requests.post(token_url, data=data, timeout=10.0)
+        try:
+            token_res = requests.post(token_url, data=data, timeout=10.0)
+            # Resilient font ambiguity retry: handles GOCSPX-O vs GOCSPX-0 and Joxltnbws vs JoxItnbws
+            if token_res.status_code != 200 and "invalid_client" in token_res.text:
+                candidates = []
+                sec = Config.GOOGLE_CLIENT_SECRET
+                if "Joxltnbws" in sec:
+                    candidates.append(sec.replace("Joxltnbws", "JoxItnbws"))
+                elif "JoxItnbws" in sec:
+                    candidates.append(sec.replace("JoxItnbws", "Joxltnbws"))
+                if "GOCSPX-O" in sec:
+                    candidates.append(sec.replace("GOCSPX-O", "GOCSPX-0"))
+                elif "GOCSPX-0" in sec:
+                    candidates.append(sec.replace("GOCSPX-0", "GOCSPX-O"))
+                for c in list(candidates):
+                    if "Joxltnbws" in c:
+                        candidates.append(c.replace("Joxltnbws", "JoxItnbws"))
+                    elif "JoxItnbws" in c:
+                        candidates.append(c.replace("JoxItnbws", "Joxltnbws"))
+                    if "GOCSPX-O" in c:
+                        candidates.append(c.replace("GOCSPX-O", "GOCSPX-0"))
+                    elif "GOCSPX-0" in c:
+                        candidates.append(c.replace("GOCSPX-0", "GOCSPX-O"))
+
+                for alt_secret in set(candidates):
+                    if alt_secret != Config.GOOGLE_CLIENT_SECRET:
+                        retry_data = dict(data, client_secret=alt_secret)
+                        token_res = requests.post(token_url, data=retry_data, timeout=10.0)
+                        if token_res.status_code == 200 or "invalid_client" not in token_res.text:
+                            break
+        except requests.RequestException as exc:
+            raise ValueError(f"Unable to reach Google OAuth servers: {str(exc)}")
 
         if token_res.status_code != 200:
             err_msg = token_res.text.replace("\n", " ").replace("\r", " ").strip()
@@ -462,25 +493,23 @@ class AuthService:
         if existing:
             if not existing["is_active"]:
                 raise PermissionError("Your account has been deactivated or suspended.")
+            if existing["role"] == "admin":
+                raise PermissionError("Google login is disabled for Administrator accounts.")
 
             user_role = existing["role"]
             authorized = cls.get_authorized_roles(existing["id"])
             if target_role != user_role and target_role in authorized:
                 user_role = target_role
-            elif target_role in ["pharmacy", "delivery", "admin"] and user_role == "customer":
-                if Config.is_demo() or "admin" in email or "pharmacy" in email or "delivery" in email:
-                    cur.execute("UPDATE users SET role = ? WHERE id = ?", (target_role, existing["id"]))
-                    user_role = target_role
-                    if target_role == "pharmacy":
-                        staff = query_db("SELECT id FROM pharmacy_staff WHERE user_id = ?", (existing["id"],), one=True)
-                        if not staff:
-                            pharm = query_db("SELECT id FROM pharmacies WHERE status = 'approved' LIMIT 1", one=True)
-                            if pharm:
-                                cur.execute("INSERT INTO pharmacy_staff (pharmacy_id, user_id, role_title) VALUES (?, ?, 'Pharmacist')", (pharm["id"], existing["id"]))
-                    elif target_role == "delivery":
-                        dp = query_db("SELECT id FROM delivery_profiles WHERE user_id = ?", (existing["id"],), one=True)
-                        if not dp:
-                            cur.execute("INSERT INTO delivery_profiles (user_id, vehicle_type, vehicle_number, driving_license, status, is_available) VALUES (?, 'EV Two-Wheeler', 'KA-05-EV-2026', 'DL-KA-2026-9988', 'approved', 1)", (existing["id"],))
+            elif target_role == "delivery" and user_role == "customer":
+                # Do not auto-approve arbitrary Google accounts for delivery; create pending profile if missing
+                dp = query_db("SELECT id, status FROM delivery_profiles WHERE user_id = ?", (existing["id"],), one=True)
+                if not dp:
+                    cur.execute(
+                        "INSERT INTO delivery_profiles (user_id, vehicle_type, vehicle_number, driving_license, status, is_available) VALUES (?, 'Two-Wheeler', 'PENDING', 'PENDING', 'pending', 0)",
+                        (existing["id"],)
+                    )
+                    conn.commit()
+                raise PermissionError("Delivery partner access requires Admin approval. Your profile is pending verification.")
 
             cur.execute("""
                 UPDATE users SET google_id = ?, profile_image = COALESCE(?, profile_image), updated_at = CURRENT_TIMESTAMP
@@ -490,31 +519,32 @@ class AuthService:
             user = dict(query_db("SELECT * FROM users WHERE id = ?", (existing["id"],), one=True))
             return user, origin, user_role
         else:
-            role_to_set = target_role if target_role in ["customer", "pharmacy", "delivery", "admin"] else "customer"
+            if target_role == "delivery":
+                # Register external Google user as customer with pending delivery profile (must be approved by Admin)
+                cur.execute("""
+                    INSERT INTO users (email, full_name, role, google_id, profile_image, is_active)
+                    VALUES (?, ?, 'delivery', ?, ?, 1)
+                """, (email, name, google_id, picture))
+                new_id = cur.lastrowid
+                cur.execute("""
+                    INSERT INTO delivery_profiles (user_id, vehicle_type, vehicle_number, driving_license, status, is_available)
+                    VALUES (?, 'Two-Wheeler', 'PENDING', 'PENDING', 'pending', 0)
+                """, (new_id,))
+                conn.commit()
+                raise PermissionError("Delivery partner access requires Admin approval. Your account has been registered as pending.")
+
+            role_to_set = "customer"
             cur.execute("""
                 INSERT INTO users (email, full_name, role, google_id, profile_image, is_active)
                 VALUES (?, ?, ?, ?, ?, 1)
             """, (email, name, role_to_set, google_id, picture))
             new_id = cur.lastrowid
 
-            if role_to_set == "customer":
-                cur.execute("""
-                    INSERT INTO customer_addresses (
-                        user_id, address_line1, address_line2, city, state, pincode, landmark, is_default
-                    ) VALUES (?, 'Google Campus / 100 Feet Rd', 'Indiranagar', 'Bengaluru', 'Karnataka', '560038', 'Metro Pillar 42', 1)
-                """, (new_id,))
-            elif role_to_set == "pharmacy":
-                pharm = query_db("SELECT id FROM pharmacies WHERE status = 'approved' LIMIT 1", one=True)
-                if pharm:
-                    cur.execute("""
-                        INSERT INTO pharmacy_staff (pharmacy_id, user_id, role_title)
-                        VALUES (?, ?, 'Pharmacist')
-                    """, (pharm["id"], new_id))
-            elif role_to_set == "delivery":
-                cur.execute("""
-                    INSERT INTO delivery_profiles (user_id, vehicle_type, vehicle_number, driving_license, status, is_available)
-                    VALUES (?, 'EV Two-Wheeler', 'KA-05-EV-2026', 'DL-KA-2026-9988', 'approved', 1)
-                """, (new_id,))
+            cur.execute("""
+                INSERT INTO customer_addresses (
+                    user_id, address_line1, address_line2, city, state, pincode, landmark, is_default
+                ) VALUES (?, 'Google Campus / 100 Feet Rd', 'Indiranagar', 'Bengaluru', 'Karnataka', '560038', 'Metro Pillar 42', 1)
+            """, (new_id,))
 
             conn.commit()
             user = dict(query_db("SELECT * FROM users WHERE id = ?", (new_id,), one=True))

@@ -108,7 +108,7 @@ def test_credential_login_all_roles(client):
         ("demo.customer@mediapp.local", "Customer@MediApp2026!", "customer"),
         ("demo.pharmacy@mediapp.local", "Pharmacy@MediApp2026!", "pharmacy"),
         ("demo.delivery@mediapp.local", "Delivery@MediApp2026!", "delivery"),
-        ("demo.admin@mediapp.local", "Admin@MediApp2026!", "admin")
+        ("admin@mediapp.local", "Admin@123", "admin")
     ]
 
     for email, pwd, expected_role in roles_credentials:
@@ -181,8 +181,8 @@ def test_switch_role_authorized_vs_unauthorized(client):
 
     # Admin switches to customer view
     client.post("/api/auth/login", json={
-        "email": "demo.admin@mediapp.local",
-        "password": "Admin@MediApp2026!"
+        "email": "admin@mediapp.local",
+        "password": "Admin@123"
     })
     switch_res = client.post("/api/auth/switch-role", json={"role": "customer"})
     assert switch_res.status_code == 200

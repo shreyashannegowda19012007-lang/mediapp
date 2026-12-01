@@ -47,6 +47,7 @@ def create_app(config_class=None) -> Flask:
     from app.routes.prescription_routes import prescription_bp
     from app.routes.ai_routes import ai_bp
     from app.routes.health_routes import health_bp
+    from app.routes.event_routes import event_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(medicine_bp)
@@ -59,6 +60,7 @@ def create_app(config_class=None) -> Flask:
     app.register_blueprint(prescription_bp)
     app.register_blueprint(ai_bp)
     app.register_blueprint(health_bp)
+    app.register_blueprint(event_bp)
 
     # 5. Global API Error Handlers and CORS
     @app.after_request
