@@ -23,27 +23,45 @@ export interface Medicine {
   requires_cold_chain?: boolean | number; // Direct database column indicator
 }
 
+export interface GenericAlternativeItem {
+  id: number;
+  name: string;
+  generic_name: string;
+  active_ingredients?: string[];
+  dosage_form: string;
+  strength: string;
+  route?: string;
+  release_type?: string;
+  price: number;
+  mrp?: number;
+  stock_quantity?: number;
+  in_stock?: boolean;
+  manufacturer: string;
+  is_cheaper: boolean;
+  savings_pct: number;
+  savings_amount: number;
+  match_category?: "A" | "B";
+  match_type: string;
+  is_bioequivalent?: boolean;
+  verification_status?: string;
+  requires_professional_review?: boolean;
+}
+
 export interface GenericAlternative {
   target_medicine?: {
     id: number;
     name: string;
     generic_name: string;
+    strength?: string;
+    dosage_form?: string;
     mrp: number;
+    effective_price?: number;
   };
   has_alternatives?: boolean;
-  alternatives?: Array<{
-    id: number;
-    name: string;
-    generic_name: string;
-    dosage_form: string;
-    strength: string;
-    price: number;
-    manufacturer: string;
-    is_cheaper: boolean;
-    savings_pct: number;
-    savings_amount: number;
-    match_type: string;
-  }>;
+  has_verified_generic?: boolean;
+  category_c_message?: string | null;
+  alternatives?: GenericAlternativeItem[];
+  therapeutic_alternatives?: GenericAlternativeItem[];
   // Legacy / fallback flat format
   brand_id?: number;
   brand_name?: string;
@@ -126,6 +144,28 @@ export interface Order {
     unit_price: number;
     prescription_required: number;
   }>;
+}
+
+export interface StructuredPrescriptionItem {
+  extracted_medicine_name: string;
+  matched_medicine: {
+    id: number;
+    name: string;
+    generic_name: string;
+    strength: string;
+    dosage_form: string;
+    mrp: number;
+    prescription_required: number;
+  } | null;
+  strength: string;
+  dosage_form: string;
+  dosage_instructions: string;
+  frequency: string;
+  duration: string;
+  quantity: string;
+  confidence: number;
+  verification_status: "verified_match" | "uncertain_requires_verification";
+  uncertain_fields: string[];
 }
 
 export interface Prescription {
@@ -292,7 +332,16 @@ export const api = {
     upload: (file: File) => {
       const formData = new FormData();
       formData.append("file", file);
-      return apiFetch<{ status: string; prescription_id: number; ocr_status: string; detected_medicines?: string[] }>(
+      return apiFetch<{
+        status: string;
+        prescription_id: number;
+        ocr_status: string;
+        detected_medicines?: string[];
+        structured_items?: StructuredPrescriptionItem[];
+        raw_text?: string;
+        ocr_confidence?: number;
+        ocr_provider?: string;
+      }>(
         "/api/prescriptions/upload",
         {
           method: "POST",
@@ -347,6 +396,28 @@ export const api = {
       apiFetch<{ status: string; inventory: Array<{ medicine_id: number; name: string; stock_quantity: number; unit_price: number }> }>(
         "/api/pharmacy/inventory"
       ),
+    getDashboard: () =>
+      apiFetch<{
+        status: string;
+        pharmacy: Record<string, unknown>;
+        metrics: Record<string, number>;
+        financials: {
+          demo_mode: boolean;
+          label: string;
+          total_orders: number;
+          completed_orders: number;
+          current_orders: number;
+          gross_sales: number;
+          platform_commission: number;
+          net_earnings: number;
+          pending_payout: number;
+          approved_payout: number;
+          paid_payout: number;
+          payout_history: Array<{ id: number; payout_reference: string; amount: number; status: string; notes: string; created_at: string; paid_at?: string }>;
+        };
+      }>("/api/pharmacy/dashboard"),
+    getEarnings: () =>
+      apiFetch<{ status: string; pharmacy_id: number; financials: Record<string, unknown> }>("/api/pharmacy/earnings"),
   },
 
   // Delivery Logistics
@@ -372,6 +443,26 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ otp }),
       }),
+    getEarnings: () =>
+      apiFetch<{
+        status: string;
+        delivery_person_id: number;
+        financials: {
+          demo_mode: boolean;
+          label: string;
+          accepted_deliveries: number;
+          completed_deliveries: number;
+          rejected_deliveries: number;
+          total_earnings: number;
+          earnings_today: number;
+          earnings_week: number;
+          earnings_month: number;
+          pending_payout: number;
+          approved_payout: number;
+          paid_payout: number;
+          payout_history: Array<{ id: number; payout_reference: string; amount: number; status: string; notes: string; created_at: string; paid_at?: string }>;
+        };
+      }>("/api/delivery/earnings"),
   },
 
   // Payment Processing & Gateways
@@ -390,10 +481,22 @@ export const api = {
 
   // AI Clinical Consultation & Emergency Triage
   ai: {
-    consult: (query: string) =>
+    consult: (
+      query: string,
+      options?: {
+        history?: Array<{ role: "user" | "model"; text: string }>;
+        conversation_id?: string | null;
+        new_conversation?: boolean;
+      }
+    ) =>
       apiFetch<{ status: string; result: Record<string, unknown> }>("/api/ai/consult", {
         method: "POST",
-        body: JSON.stringify({ query }),
+        body: JSON.stringify({
+          query,
+          history: options?.history,
+          conversation_id: options?.conversation_id || undefined,
+          new_conversation: options?.new_conversation || false,
+        }),
       }),
   },
 
@@ -417,5 +520,67 @@ export const api = {
         hourly_fulfillment?: Array<{ hour: string; orders: number; avgMins: number }>;
         category_savings?: Array<{ category: string; savingsPct: number; brandedPrice: number; genericPrice: number }>;
       }>(timeframe && timeframe !== "all" ? `/api/admin/analytics?timeframe=${encodeURIComponent(timeframe)}` : "/api/admin/analytics"),
+    getFinancials: () =>
+      apiFetch<{
+        status: string;
+        demo_mode: boolean;
+        label: string;
+        settings: { commission_rate_pct: number; delivery_payout_per_order: number };
+        summary: {
+          customer_payments_received: number;
+          successful_payments_count: number;
+          failed_payments_count: number;
+          refunds_amount: number;
+          refunds_count: number;
+          gross_medicine_sales: number;
+          platform_commission_revenue: number;
+          pharmacy_net_earnings: number;
+          delivery_partner_earnings: number;
+          pending_payouts: number;
+          completed_payouts: number;
+        };
+        pharmacy_analytics: Array<{
+          recipient_type: string;
+          recipient_id: number;
+          name: string;
+          city: string;
+          total_orders: number;
+          gross_sales: number;
+          net_earnings: number;
+          pending_payout: number;
+          paid_payout: number;
+        }>;
+        delivery_analytics: Array<{
+          recipient_type: string;
+          recipient_id: number;
+          name: string;
+          email: string;
+          completed_deliveries: number;
+          total_earnings: number;
+          pending_payout: number;
+          paid_payout: number;
+        }>;
+        ledger_entries: Array<{
+          id: number;
+          entry_type: string;
+          order_id?: string;
+          payout_id?: number;
+          entity_type: string;
+          entity_id: number;
+          amount: number;
+          description: string;
+          created_at: string;
+        }>;
+      }>("/api/admin/financials"),
+    simulatePayout: (payload: { recipient_type: "pharmacy" | "delivery"; recipient_id: number; action: "approve" | "pay" | "fail"; notes?: string }) =>
+      apiFetch<{ status: string; payout: Record<string, unknown> }>("/api/admin/payouts/simulate", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    updateFinancialSettings: (payload: { commission_rate_pct?: number; delivery_payout_per_order?: number }) =>
+      apiFetch<{ status: string; settings: { commission_rate_pct: number; delivery_payout_per_order: number } }>("/api/admin/settings/financial", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
   },
 };

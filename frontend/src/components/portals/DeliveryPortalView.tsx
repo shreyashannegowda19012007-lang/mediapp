@@ -23,11 +23,18 @@ interface DeliveryPortalViewProps {
 
 export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps) {
   const { user, logout } = useAuthStore();
-  const [metrics, setMetrics] = useState({
-    deliveries: 0,
-    today_payout: 0,
+  const [financials, setFinancials] = useState({
+    accepted_deliveries: 0,
+    completed_deliveries: 0,
+    rejected_deliveries: 0,
     total_earnings: 0,
-    rating: 4.8
+    earnings_today: 0,
+    earnings_week: 0,
+    earnings_month: 0,
+    pending_payout: 0,
+    approved_payout: 0,
+    paid_payout: 0,
+    payout_history: [] as Array<{ id: number; payout_reference: string; amount: number; status: string; notes: string; created_at: string; paid_at?: string }>,
   });
 
   const handleGoogleSignIn = async () => {
@@ -52,8 +59,23 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
   const fetchDeliveries = async (showRefresh = false) => {
     if (showRefresh) setIsRefreshing(true);
     try {
-      const avail = await api.delivery.getAvailableRuns();
-      setAvailableDeliveries(avail.orders || []);
+      const [availRes, earnRes, myOrdersRes] = await Promise.allSettled([
+        api.delivery.getAvailableRuns(),
+        api.delivery.getEarnings(),
+        api.orders.list(),
+      ]);
+      if (availRes.status === "fulfilled") {
+        setAvailableDeliveries(availRes.value.orders || []);
+      }
+      if (earnRes.status === "fulfilled" && earnRes.value.financials) {
+        setFinancials(earnRes.value.financials);
+      }
+      if (myOrdersRes.status === "fulfilled") {
+        const active = (myOrdersRes.value.orders || []).find(
+          (o) => ["DELIVERY_ASSIGNED", "PICKED_UP", "IN_TRANSIT"].includes(o.order_status || o.status || "")
+        ) || null;
+        setActiveOrder(active);
+      }
     } catch {
       // Keep state
     } finally {
@@ -70,7 +92,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
   const handleClaim = async (orderId: string | number) => {
     try {
       await api.delivery.acceptRun(orderId);
-      await fetchDeliveries();
+      await fetchDeliveries(false);
     } catch (e) {
       console.error(e);
     }
@@ -79,7 +101,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
   const handlePickup = async (orderId: string | number) => {
     try {
       await api.delivery.pickup(orderId);
-      await fetchDeliveries();
+      await fetchDeliveries(false);
     } catch (e) {
       console.error(e);
     }
@@ -88,7 +110,7 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
   const handleStartTransit = async (orderId: string | number) => {
     try {
       await api.delivery.markInTransit(orderId);
-      await fetchDeliveries();
+      await fetchDeliveries(false);
     } catch (e) {
       console.error(e);
     }
@@ -100,15 +122,9 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
     setOtpFeedback(null);
     try {
       await api.delivery.verifyHandoff(activeOrder.id, otpInput.trim());
-      setOtpFeedback("Delivery Handover Verified Successfully! ₹75 Payout Added.");
-      setMetrics(prev => ({
-        ...prev,
-        deliveries: prev.deliveries + 1,
-        today_payout: prev.today_payout + 75,
-        total_earnings: prev.total_earnings + 75
-      }));
+      setOtpFeedback("Delivery Handover Verified Successfully! Earnings recorded in ledger.");
       setOtpInput("");
-      await fetchDeliveries();
+      await fetchDeliveries(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Invalid OTP code. Please ask the patient for the 6-digit verification code.";
       setOtpFeedback(msg);
@@ -116,17 +132,6 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
       setIsVerifyingOtp(false);
     }
   };
-
-  // Weekly earnings bars (Mon to Sun)
-  const days = [
-    { name: "Mon", amount: 0, height: 10 },
-    { name: "Tue", amount: 0, height: 10 },
-    { name: "Wed", amount: 0, height: 10 },
-    { name: "Thu", amount: 0, height: 10 },
-    { name: "Fri", amount: 0, height: 10 },
-    { name: "Sat", amount: 0, height: 10 },
-    { name: "Sun", amount: 0, height: 10 }
-  ];
 
   return (
     <div className="relative min-h-screen bg-[#070b14] text-slate-100 flex flex-col justify-between overflow-x-hidden selection:bg-amber-500 selection:text-black">
@@ -183,42 +188,41 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
 
       {/* Main Container */}
       <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-7">
-        {/* 4 Metric KPI Cards */}
+        {/* 4 Metric KPI Cards (Authoritative DB Financials) */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              DELIVERIES
+              COMPLETED / ACCEPTED / REJECTED
             </span>
-            <span className="text-2xl sm:text-3xl font-extrabold text-white">
-              {metrics.deliveries}
+            <span className="text-xl sm:text-2xl font-extrabold text-white">
+              {financials.completed_deliveries} / {financials.accepted_deliveries} / {financials.rejected_deliveries}
             </span>
           </div>
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              TODAY&apos;S PAYOUT
+              EARNINGS TODAY (DEMO)
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-emerald-400">
-              ₹{metrics.today_payout}
+              ₹{financials.earnings_today.toFixed(2)}
             </span>
           </div>
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              TOTAL EARNINGS
+              TOTAL EARNINGS (DEMO)
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-amber-500">
-              ₹{metrics.total_earnings}
+              ₹{financials.total_earnings.toFixed(2)}
             </span>
           </div>
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              RATING
+              PENDING / PAID PAYOUT
             </span>
-            <div className="flex items-center gap-1 text-2xl sm:text-3xl font-extrabold text-amber-400">
-              <span>{metrics.rating}</span>
-              <Star className="h-5 w-5 fill-amber-400 text-amber-400" />
+            <div className="text-lg sm:text-xl font-extrabold text-cyan-400">
+              ₹{financials.pending_payout.toFixed(0)} / ₹{financials.paid_payout.toFixed(0)}
             </div>
           </div>
         </div>
@@ -265,6 +269,15 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
                 </button>
               )}
 
+              {activeOrder.order_status === "PICKED_UP" && (
+                <button
+                  onClick={() => handleStartTransit(activeOrder.id)}
+                  className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition-all cursor-pointer"
+                >
+                  Start Transit (En Route)
+                </button>
+              )}
+
               {activeOrder.order_status === "IN_TRANSIT" && (
                 <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 space-y-3">
                   <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
@@ -294,8 +307,25 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
                 </div>
               )}
             </div>
+          ) : availableDeliveries.length > 0 ? (
+            <div className="space-y-3">
+              {availableDeliveries.map((avail) => (
+                <div key={avail.id} className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold text-white">Order #{avail.id} · ₹{Number(avail.total_amount || 0).toFixed(2)}</div>
+                    <div className="text-slate-400">Pickup: {avail.pharmacy_name || "Dispensary"} → {avail.delivery_address || "Customer"}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleClaim(avail.id)}
+                    className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    Accept Delivery
+                  </button>
+                </div>
+              ))}
+            </div>
           ) : (
-            /* Empty State Card from Screenshot 6 */
             <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-8 text-center shadow-lg">
               <p className="text-xs sm:text-sm text-slate-400 leading-relaxed font-normal">
                 No ready pickups yet — pharmacy must Accept -&gt; Pack -&gt; Mark ready.
@@ -304,32 +334,60 @@ export function DeliveryPortalView({ onBackToPortals }: DeliveryPortalViewProps)
           )}
         </div>
 
-        {/* SECTION 2: Earnings Chart */}
-        <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-6 shadow-xl">
-          <div className="flex items-center gap-2 text-sm font-bold text-white">
-            <Wallet className="h-4 w-4 text-amber-500" />
-            <span>Earnings</span>
+        {/* SECTION 2: Earnings & Payout Ledger (DEMO / SIMULATED FINANCIALS) */}
+        <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4 shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-bold text-white">
+              <Wallet className="h-4 w-4 text-amber-500" />
+              <span>Delivery Earnings &amp; Payouts</span>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
+              DEMO / SIMULATED FINANCIALS
+            </span>
           </div>
 
-          {/* Bar Chart Area */}
-          <div className="pt-4 pb-2 px-2 flex items-end justify-between gap-2 h-44 border-b border-slate-800/80">
-            {days.map((day) => (
-              <div key={day.name} className="flex-1 flex flex-col items-center gap-2 group">
-                <span className="text-[10px] text-slate-500 font-mono">₹{day.amount}</span>
-                <div className="w-full max-w-[40px] bg-slate-900 group-hover:bg-amber-500/20 rounded-t-md transition-colors flex items-end justify-center h-28">
-                  <div
-                    className="w-full bg-amber-500/80 rounded-t-md transition-all"
-                    style={{ height: `${day.height}%` }}
-                  />
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Today</span>
+              <span className="text-base font-bold text-white">₹{financials.earnings_today.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">This Week</span>
+              <span className="text-base font-bold text-white">₹{financials.earnings_week.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">This Month</span>
+              <span className="text-base font-bold text-white">₹{financials.earnings_month.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Pending Payout</span>
+              <span className="text-base font-bold text-amber-400">₹{financials.pending_payout.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Paid Out</span>
+              <span className="text-base font-bold text-emerald-400">₹{financials.paid_payout.toFixed(2)}</span>
+            </div>
+          </div>
+
+          {financials.payout_history.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-800/80 text-xs">
+              <div className="text-[11px] font-bold uppercase text-slate-400">Payout History</div>
+              {financials.payout_history.slice(0, 5).map((p) => (
+                <div key={p.id} className="flex items-center justify-between py-1.5 px-2.5 rounded-lg bg-slate-900/50">
+                  <div>
+                    <span className="font-mono text-white font-semibold">{p.payout_reference}</span>
+                    <span className="text-slate-400 text-[11px] ml-2">{p.notes}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-emerald-400">₹{p.amount.toFixed(2)}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-500/10 text-emerald-400">
+                      {p.status}
+                    </span>
+                  </div>
                 </div>
-                <span className="text-[11px] text-slate-400 font-medium">{day.name}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="text-right text-xs text-slate-400">
-            Session earnings <span className="font-bold text-white">₹{metrics.today_payout}</span>
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       </main>
 

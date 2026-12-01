@@ -50,12 +50,35 @@ const defaultInventory: InventoryItem[] = [
 ];
 
 export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps) {
-  const { user, logout, fetchSession } = useAuthStore();
+  const { user, logout } = useAuthStore();
   const [orders, setOrders] = useState<PharmacyOrder[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>(defaultInventory);
   const [searchFilter, setSearchFilter] = useState("");
   const [isLoadingOrders, setIsLoadingOrders] = useState(false);
-  const [activeStep, setActiveStep] = useState<number>(3); // 1: Accepted, 2: Packing, 3: Ready for pickup, 4: Picked up
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [financials, setFinancials] = useState<{
+    total_orders: number;
+    completed_orders: number;
+    current_orders: number;
+    gross_sales: number;
+    platform_commission: number;
+    net_earnings: number;
+    pending_payout: number;
+    approved_payout: number;
+    paid_payout: number;
+    payout_history: Array<{ id: number; payout_reference: string; amount: number; status: string; notes: string; created_at: string; paid_at?: string }>;
+  }>({
+    total_orders: 0,
+    completed_orders: 0,
+    current_orders: 0,
+    gross_sales: 0,
+    platform_commission: 0,
+    net_earnings: 0,
+    pending_payout: 0,
+    approved_payout: 0,
+    paid_payout: 0,
+    payout_history: [],
+  });
 
   const handleGoogleSignIn = async () => {
     try {
@@ -71,38 +94,53 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
 
   const fetchOrders = async (showLoading = false) => {
     if (showLoading) setIsLoadingOrders(true);
+    setActionError(null);
     try {
-      const res = await api.orders.list();
-      if (res && res.orders && res.orders.length > 0) {
-        setOrders(res.orders);
-      } else {
-        // High fidelity sample order from Screenshot 4
-        setOrders([
-          {
-            id: 306374,
-            customer_name: "Shreyas S M",
-            location: "rr nagar",
-            distance: "2.5 km",
-            items_count: 4,
-            total_amount: 549.5,
-            status: "READY_FOR_PICKUP"
-          } as unknown as Order
-        ]);
+      const [dashRes, ordRes, invRes] = await Promise.allSettled([
+        api.pharmacy.getDashboard(),
+        api.pharmacy.getOrders(),
+        api.pharmacy.getInventory(),
+      ]);
+      if (dashRes.status === "fulfilled" && dashRes.value.financials) {
+        setFinancials(dashRes.value.financials);
+      }
+      if (ordRes.status === "fulfilled") {
+        setOrders((ordRes.value.orders || []) as PharmacyOrder[]);
+      }
+      if (invRes.status === "fulfilled" && invRes.value.inventory?.length > 0) {
+        setInventory(
+          invRes.value.inventory.slice(0, 30).map((it) => ({
+            id: it.medicine_id,
+            name: it.name,
+            generic_name: "",
+            category: "Dispensary",
+            price: Number(it.unit_price || 0),
+            stock: Number(it.stock_quantity || 0),
+            is_stocked: Number(it.stock_quantity || 0) > 0,
+          }))
+        );
       }
     } catch {
-      setOrders([
-        {
-          id: 306374,
-          customer_name: "Shreyas S M",
-          location: "rr nagar",
-          distance: "2.5 km",
-          items_count: 4,
-          total_amount: 549.5,
-          status: "READY_FOR_PICKUP"
-        } as unknown as Order
-      ]);
+      // Keep state
     } finally {
       setIsLoadingOrders(false);
+    }
+  };
+
+  const handleAdvanceOrder = async (ord: PharmacyOrder) => {
+    setActionError(null);
+    const st = ord.order_status || ord.status || "PLACED";
+    try {
+      if (st === "PLACED" || st === "PRESCRIPTION_VERIFIED" || st === "ACCEPTED" || st === "PREPARING") {
+        if (st === "PREPARING") {
+          await api.pharmacy.dispatchOrder(ord.id);
+        } else {
+          await api.pharmacy.packOrder(ord.id);
+        }
+      }
+      await fetchOrders(false);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : "Failed to update order status.");
     }
   };
 
@@ -203,43 +241,98 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
 
       {/* Main Container */}
       <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-8 space-y-7">
-        {/* 4 Metric KPI Cards */}
+        {/* 4 Metric KPI Cards (Authoritative DB Financials) */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              ORDERS SEEN
+              TOTAL ORDERS
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-white">
-              {orders.length}
+              {financials.total_orders || orders.length}
             </span>
           </div>
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              ACCEPTED
+              COMPLETED / ACTIVE
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-emerald-400">
-              {orders.length > 0 ? "1" : "0"}
+              {financials.completed_orders} / {financials.current_orders}
             </span>
           </div>
 
           <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              MISSED
-            </span>
-            <span className="text-2xl sm:text-3xl font-extrabold text-rose-500">
-              0
-            </span>
-          </div>
-
-          <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
-              REVENUE
+              NET EARNINGS (DEMO)
             </span>
             <span className="text-2xl sm:text-3xl font-extrabold text-purple-400">
-              ₹549.5
+              ₹{financials.net_earnings.toFixed(2)}
             </span>
           </div>
+
+          <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
+              PENDING PAYOUT (DEMO)
+            </span>
+            <span className="text-2xl sm:text-3xl font-extrabold text-amber-400">
+              ₹{financials.pending_payout.toFixed(2)}
+            </span>
+          </div>
+        </div>
+
+        {/* DEMO / SIMULATED FINANCIALS & PAYOUT LEDGER */}
+        <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-white">Pharmacy Earnings &amp; Payouts</h3>
+              <p className="text-[11px] text-slate-400">Authoritative database ledger — DEMO / SIMULATED FINANCIALS (no real bank transfer)</p>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
+              DEMO FINANCIALS
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Gross Medicine Sales</span>
+              <span className="text-base font-bold text-white">₹{financials.gross_sales.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Platform Commission</span>
+              <span className="text-base font-bold text-rose-400">₹{financials.platform_commission.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Net Earnings</span>
+              <span className="text-base font-bold text-emerald-400">₹{financials.net_earnings.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Pending Payout</span>
+              <span className="text-base font-bold text-amber-400">₹{financials.pending_payout.toFixed(2)}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+              <span className="text-[10px] uppercase text-slate-400 block">Total Paid Out</span>
+              <span className="text-base font-bold text-cyan-400">₹{financials.paid_payout.toFixed(2)}</span>
+            </div>
+          </div>
+
+          {financials.payout_history.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-800/80 text-xs">
+              <div className="text-[11px] font-bold uppercase text-slate-400">Payout History</div>
+              {financials.payout_history.slice(0, 5).map((p) => (
+                <div key={p.id} className="flex items-center justify-between py-1.5 px-2.5 rounded-lg bg-slate-900/50">
+                  <div>
+                    <span className="font-mono text-white font-semibold">{p.payout_reference}</span>
+                    <span className="text-slate-400 text-[11px] ml-2">{p.notes}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-emerald-400">₹{p.amount.toFixed(2)}</span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-emerald-500/10 text-emerald-400">
+                      {p.status}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* SECTION 1: Live Orders */}
@@ -262,86 +355,75 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
             </button>
           </div>
 
-          {/* Active Order Card */}
-          {orders.map((ord, idx) => (
-            <div
-              key={ord.id || idx}
-              className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4 shadow-xl"
-            >
-              <div className="flex items-center justify-between text-xs sm:text-sm">
-                <span className="font-bold text-white">
-                  Order #{ord.id} · <span className="text-slate-400 font-normal">{ord.distance || "2.5 km"}</span>
-                </span>
-                <span className="text-xs text-slate-300 font-semibold">
-                  {ord.items_count || 4} items · <strong className="text-white">₹{ord.total_amount || 549.5}</strong>
-                </span>
-              </div>
-
-              <div className="text-xs text-slate-400">
-                {ord.customer_name || "Shreyas S M"} · {ord.location || "rr nagar"}
-              </div>
-
-              {/* 4-Step Milestone Stepper */}
-              <div className="flex items-center gap-2 sm:gap-4 overflow-x-auto py-2">
-                {/* Step 1: Accepted */}
-                <button
-                  onClick={() => setActiveStep(1)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-all shrink-0 ${
-                    activeStep >= 1
-                      ? "bg-indigo-600 text-white border border-indigo-500"
-                      : "bg-slate-900 text-slate-500 border border-slate-800"
-                  }`}
-                >
-                  <Check className="h-3.5 w-3.5 stroke-[3]" />
-                  <span>Accepted</span>
-                </button>
-
-                {/* Step 2: Packing */}
-                <button
-                  onClick={() => setActiveStep(2)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-all shrink-0 ${
-                    activeStep >= 2
-                      ? "bg-indigo-600 text-white border border-indigo-500"
-                      : "bg-slate-900 text-slate-500 border border-slate-800"
-                  }`}
-                >
-                  <Check className="h-3.5 w-3.5 stroke-[3]" />
-                  <span>Packing</span>
-                </button>
-
-                {/* Step 3: Ready for pickup */}
-                <button
-                  onClick={() => setActiveStep(3)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-all shrink-0 ${
-                    activeStep >= 3
-                      ? "bg-indigo-600 text-white border border-indigo-500"
-                      : "bg-slate-900 text-slate-500 border border-slate-800"
-                  }`}
-                >
-                  <Check className="h-3.5 w-3.5 stroke-[3]" />
-                  <span>Ready for pickup</span>
-                </button>
-
-                {/* Step 4: Picked up */}
-                <button
-                  onClick={() => setActiveStep(4)}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-all shrink-0 ${
-                    activeStep >= 4
-                      ? "bg-indigo-600 text-white border border-indigo-500"
-                      : "bg-slate-900 text-slate-500 border border-slate-800"
-                  }`}
-                >
-                  <span className="w-3.5 h-3.5 rounded-full border border-slate-500 inline-block" />
-                  <span>Picked up</span>
-                </button>
-              </div>
-
-              {/* Status Note */}
-              <div className="text-xs font-semibold text-emerald-400">
-                Ready - visible to delivery partners
-              </div>
+          {actionError && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+              {actionError}
             </div>
-          ))}
+          )}
+
+          {/* Active Order Cards from Database */}
+          {orders.length === 0 ? (
+            <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-8 text-center text-xs text-slate-400">
+              No orders in queue yet. Sign in as Pharmacy Partner to manage live orders.
+            </div>
+          ) : orders.map((ord, idx) => {
+            const st = ord.order_status || ord.status || "PLACED";
+            const stepNum =
+              st === "DELIVERED" || st === "IN_TRANSIT" || st === "PICKED_UP" ? 4 :
+              st === "READY_FOR_PICKUP" || st === "DELIVERY_ASSIGNED" ? 3 :
+              st === "PREPARING" ? 2 :
+              st === "ACCEPTED" ? 1 : 0;
+            const nextActionLabel =
+              st === "PLACED" || st === "PRESCRIPTION_VERIFIED" || st === "ACCEPTED"
+                ? "Pack Order"
+                : st === "PREPARING"
+                ? "Mark Ready for Pickup"
+                : null;
+            return (
+              <div
+                key={ord.id || idx}
+                className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4 shadow-xl"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+                  <span className="font-bold text-white">
+                    Order #{ord.id} · <span className="text-cyan-400 font-semibold">{st}</span>
+                  </span>
+                  <span className="text-xs text-slate-300 font-semibold">
+                    Payment: <strong className="uppercase">{ord.payment_status || "pending"}</strong> · <strong className="text-white">₹{Number(ord.total_amount || 0).toFixed(2)}</strong>
+                  </span>
+                </div>
+
+                <div className="text-xs text-slate-400">
+                  {ord.customer_name || "Customer"} · {ord.delivery_address || ord.location || "Bengaluru"}
+                </div>
+
+                <div className="flex items-center gap-2 sm:gap-3 overflow-x-auto py-1 text-xs">
+                  <span className={`px-3 py-1 rounded-full font-semibold ${stepNum >= 1 ? "bg-indigo-600 text-white" : "bg-slate-900 text-slate-500"}`}>
+                    1. Accepted
+                  </span>
+                  <span className={`px-3 py-1 rounded-full font-semibold ${stepNum >= 2 ? "bg-indigo-600 text-white" : "bg-slate-900 text-slate-500"}`}>
+                    2. Packing
+                  </span>
+                  <span className={`px-3 py-1 rounded-full font-semibold ${stepNum >= 3 ? "bg-indigo-600 text-white" : "bg-slate-900 text-slate-500"}`}>
+                    3. Ready for Pickup
+                  </span>
+                  <span className={`px-3 py-1 rounded-full font-semibold ${stepNum >= 4 ? "bg-emerald-600 text-white" : "bg-slate-900 text-slate-500"}`}>
+                    4. Picked Up / Delivered
+                  </span>
+                </div>
+
+                {nextActionLabel && (
+                  <button
+                    type="button"
+                    onClick={() => handleAdvanceOrder(ord)}
+                    className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold cursor-pointer"
+                  >
+                    {nextActionLabel}
+                  </button>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         {/* SECTION 2: Daily Inventory */}

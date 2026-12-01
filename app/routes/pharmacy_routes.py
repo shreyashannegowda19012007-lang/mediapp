@@ -72,6 +72,9 @@ def get_dashboard_metrics():
         LIMIT 10
     """, (pharmacy_id,))
 
+    from app.services.financial_service import FinancialService
+    financials = FinancialService.get_pharmacy_financials(pharmacy_id)
+
     return jsonify({
         "status": "success",
         "pharmacy": dict(pharmacy),
@@ -86,7 +89,24 @@ def get_dashboard_metrics():
             "total_revenue": round(float(revenue), 2),
             "low_stock_alerts": low_stock["count"] if low_stock else 0
         },
+        "financials": financials,
         "active_queue": [dict(o) for o in pending_orders]
+    })
+
+
+@pharmacy_bp.route("/earnings", methods=["GET"])
+@login_required
+@roles_required("pharmacy", "admin")
+def get_pharmacy_earnings():
+    try:
+        pharmacy_id = get_current_pharmacy_id()
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    from app.services.financial_service import FinancialService
+    return jsonify({
+        "status": "success",
+        "pharmacy_id": pharmacy_id,
+        "financials": FinancialService.get_pharmacy_financials(pharmacy_id),
     })
 
 @pharmacy_bp.route("/orders", methods=["GET"])

@@ -33,12 +33,64 @@ interface PharmacyShop {
 export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   const { user, logout } = useAuthStore();
   const [stats, setStats] = useState({
-    live_orders: 15,
-    order_revenue: 2188.5,
-    active_pharmacies: 6,
-    total_pharmacies: 7,
-    pending: 1
+    live_orders: 0,
+    order_revenue: 0,
+    active_pharmacies: 0,
+    total_pharmacies: 0,
+    pending: 0,
+    order_breakdown: {} as Record<string, number>,
   });
+  const [financials, setFinancials] = useState<{
+    settings: { commission_rate_pct: number; delivery_payout_per_order: number };
+    summary: {
+      customer_payments_received: number;
+      successful_payments_count: number;
+      failed_payments_count: number;
+      refunds_amount: number;
+      refunds_count: number;
+      gross_medicine_sales: number;
+      platform_commission_revenue: number;
+      pharmacy_net_earnings: number;
+      delivery_partner_earnings: number;
+      pending_payouts: number;
+      completed_payouts: number;
+    };
+    pharmacy_analytics: Array<{
+      recipient_type: string;
+      recipient_id: number;
+      name: string;
+      city: string;
+      total_orders: number;
+      gross_sales: number;
+      net_earnings: number;
+      pending_payout: number;
+      paid_payout: number;
+    }>;
+    delivery_analytics: Array<{
+      recipient_type: string;
+      recipient_id: number;
+      name: string;
+      email: string;
+      completed_deliveries: number;
+      total_earnings: number;
+      pending_payout: number;
+      paid_payout: number;
+    }>;
+    ledger_entries: Array<{
+      id: number;
+      entry_type: string;
+      order_id?: string;
+      payout_id?: number;
+      entity_type: string;
+      entity_id: number;
+      amount: number;
+      description: string;
+      created_at: string;
+    }>;
+  } | null>(null);
+  const [commRateInput, setCommRateInput] = useState("12.0");
+  const [delivPayoutInput, setDelivPayoutInput] = useState("30.0");
+  const [payoutFeedback, setPayoutFeedback] = useState<string | null>(null);
 
   const handleGoogleSignIn = async () => {
     try {
@@ -52,71 +104,7 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
     }
   };
 
-  const [pharmacies, setPharmacies] = useState<PharmacyShop[]>([
-    {
-      id: "s3",
-      name: "Wellness Forever — BTM",
-      location: "BTM 2nd Stage, Bengaluru",
-      orders_count: 57,
-      gps: "12.917,77.610",
-      is_online: true,
-      status: "active"
-    },
-    {
-      id: "s4",
-      name: "Sri Sai Medicals — Jayanagar",
-      location: "4th Block, Jayanagar, Bengaluru",
-      orders_count: 63,
-      gps: "12.931,77.584",
-      is_online: false,
-      status: "inactive"
-    },
-    {
-      id: "s04bce527744",
-      name: "Green Cross Pharmacy",
-      location: "Indiranagar 100 Feet Rd",
-      orders_count: 0,
-      gps: "12.978,77.641",
-      is_online: true,
-      status: "active"
-    },
-    {
-      id: "s44f964be3cf",
-      name: "Anne medical stores",
-      location: "rr nagar",
-      orders_count: 0,
-      gps: "12.923,77.501",
-      is_online: true,
-      status: "active"
-    },
-    {
-      id: "sc4d4c0542b7",
-      name: "apollo",
-      location: "rv college",
-      orders_count: 0,
-      gps: "no GPS",
-      is_online: true,
-      status: "active"
-    },
-    {
-      id: "s6062c310ca6",
-      name: "anne medical",
-      location: "rr nagar",
-      orders_count: 0,
-      gps: "no GPS",
-      is_online: true,
-      status: "active"
-    },
-    {
-      id: "s44be59c92f",
-      name: "Rv medicals",
-      location: "Current Location (12.9235, 77.5011)",
-      orders_count: 0,
-      gps: "no GPS",
-      is_online: true,
-      status: "active"
-    }
-  ]);
+  const [pharmacies, setPharmacies] = useState<PharmacyShop[]>([]);
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
@@ -127,20 +115,84 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
   const refreshData = async (showIndicator = false) => {
     if (showIndicator) setIsRefreshing(true);
     try {
-      const res = await api.admin.getAnalytics();
-      if (res && res.metrics) {
+      const [statsRes, finRes] = await Promise.allSettled([
+        api.admin.getAnalytics(),
+        api.admin.getFinancials(),
+      ]);
+      if (statsRes.status === "fulfilled" && statsRes.value?.metrics) {
+        const m = statsRes.value.metrics as Record<string, unknown>;
+        const pharmBreakdown = (m.pharmacy_breakdown || {}) as Record<string, number>;
         setStats({
-          live_orders: res.metrics.total_orders || 15,
-          order_revenue: res.metrics.total_revenue || 2188.5,
-          active_pharmacies: pharmacies.filter(p => p.status === "active").length,
-          total_pharmacies: pharmacies.length,
-          pending: res.metrics.low_stock_alerts || 1
+          live_orders: Number(m.total_orders || 0),
+          order_revenue: Number(m.total_revenue || 0),
+          active_pharmacies: Number(pharmBreakdown.approved || 0),
+          total_pharmacies: Number(m.total_pharmacies || 0),
+          pending: Number(m.low_stock_alerts || 0),
+          order_breakdown: (m.order_breakdown || {}) as Record<string, number>,
         });
+      }
+      if (finRes.status === "fulfilled" && finRes.value) {
+        setFinancials(finRes.value);
+        if (finRes.value.settings) {
+          setCommRateInput(String(finRes.value.settings.commission_rate_pct));
+          setDelivPayoutInput(String(finRes.value.settings.delivery_payout_per_order));
+        }
+        if (finRes.value.pharmacy_analytics) {
+          setPharmacies(
+            finRes.value.pharmacy_analytics.map((p) => ({
+              id: String(p.recipient_id),
+              name: p.name,
+              location: p.city || "Bengaluru",
+              orders_count: p.total_orders,
+              gps: "Verified",
+              is_online: true,
+              status: "active",
+            }))
+          );
+        }
       }
     } catch {
       // Keep state
     } finally {
       setIsRefreshing(false);
+    }
+  };
+
+  const handleSimulatePayout = async (
+    recipientType: "pharmacy" | "delivery",
+    recipientId: number,
+    action: "approve" | "pay"
+  ) => {
+    setPayoutFeedback(null);
+    try {
+      const res = await api.admin.simulatePayout({
+        recipient_type: recipientType,
+        recipient_id: recipientId,
+        action,
+      });
+      setPayoutFeedback(
+        `Simulated ${action.toUpperCase()} completed: Ref ${String(res.payout?.payout_reference || "")} (₹${Number(res.payout?.amount || 0).toFixed(2)})`
+      );
+      await refreshData(false);
+    } catch (err: unknown) {
+      setPayoutFeedback(err instanceof Error ? err.message : "Payout simulation failed.");
+    }
+  };
+
+  const handleSaveFinancialSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPayoutFeedback(null);
+    try {
+      const res = await api.admin.updateFinancialSettings({
+        commission_rate_pct: parseFloat(commRateInput),
+        delivery_payout_per_order: parseFloat(delivPayoutInput),
+      });
+      setPayoutFeedback(
+        `Saved DEMO settings: Commission ${res.settings.commission_rate_pct}% | Delivery Payout ₹${res.settings.delivery_payout_per_order}/order`
+      );
+      await refreshData(false);
+    } catch (err: unknown) {
+      setPayoutFeedback(err instanceof Error ? err.message : "Failed to save financial settings.");
     }
   };
 
@@ -313,6 +365,159 @@ export function AdminPortalView({ onBackToPortals }: AdminPortalViewProps) {
             <Shield className="h-5 w-5 text-rose-500 mt-1" />
           </div>
         </div>
+
+        {/* DEMO / SIMULATED FINANCIALS & PARTNER PAYOUTS */}
+        {financials && (
+          <div className="space-y-5">
+            <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-white">DEMO / SIMULATED FINANCIALS</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Database-derived payments, platform commission, partner earnings, and simulated payouts (no real transfers).
+                  </p>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                  SIMULATED LEDGER
+                </span>
+              </div>
+
+              {payoutFeedback && (
+                <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs text-cyan-300 font-medium">
+                  {payoutFeedback}
+                </div>
+              )}
+
+              {/* Order Status Breakdown */}
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                {Object.entries(stats.order_breakdown || {}).map(([k, v]) => (
+                  <span key={k} className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 font-mono">
+                    {k}: <strong className="text-white">{v}</strong>
+                  </span>
+                ))}
+              </div>
+
+              {/* Financial KPI Grid */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                  <span className="text-[10px] uppercase text-slate-400 block">Payments Received</span>
+                  <span className="text-base font-bold text-emerald-400">₹{financials.summary.customer_payments_received.toFixed(2)}</span>
+                  <span className="text-[10px] text-slate-500 block">{financials.summary.successful_payments_count} ok / {financials.summary.failed_payments_count} fail</span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                  <span className="text-[10px] uppercase text-slate-400 block">Gross Medicine Sales</span>
+                  <span className="text-base font-bold text-white">₹{financials.summary.gross_medicine_sales.toFixed(2)}</span>
+                  <span className="text-[10px] text-slate-500 block">Refunds: ₹{financials.summary.refunds_amount.toFixed(2)}</span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                  <span className="text-[10px] uppercase text-slate-400 block">Platform Commission</span>
+                  <span className="text-base font-bold text-cyan-400">₹{financials.summary.platform_commission_revenue.toFixed(2)}</span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                  <span className="text-[10px] uppercase text-slate-400 block">Pharmacy + Delivery Net</span>
+                  <span className="text-base font-bold text-purple-400">
+                    ₹{(financials.summary.pharmacy_net_earnings + financials.summary.delivery_partner_earnings).toFixed(2)}
+                  </span>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                  <span className="text-[10px] uppercase text-slate-400 block">Pending / Paid Payouts</span>
+                  <span className="text-base font-bold text-amber-400">
+                    ₹{financials.summary.pending_payouts.toFixed(2)} / ₹{financials.summary.completed_payouts.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Configurable Commission & Delivery Payout Settings */}
+              <form onSubmit={handleSaveFinancialSettings} className="flex flex-wrap items-end gap-3 pt-2 border-t border-slate-800/80 text-xs">
+                <div>
+                  <label className="text-[10px] uppercase text-slate-400 block mb-1">Commission % (DEMO)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="50"
+                    value={commRateInput}
+                    onChange={(e) => setCommRateInput(e.target.value)}
+                    className="w-28 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] uppercase text-slate-400 block mb-1">Delivery Payout / Order (INR)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="0"
+                    max="5000"
+                    value={delivPayoutInput}
+                    onChange={(e) => setDelivPayoutInput(e.target.value)}
+                    className="w-36 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                  />
+                </div>
+                <button type="submit" className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold cursor-pointer border border-slate-700">
+                  Save Settings
+                </button>
+              </form>
+            </div>
+
+            {/* Pharmacy-wise Earnings & Simulated Payouts */}
+            <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-3 text-xs">
+              <div className="font-bold text-white text-sm">Pharmacy Partner Payouts (DEMO)</div>
+              <div className="divide-y divide-slate-800/80">
+                {financials.pharmacy_analytics.map((p) => (
+                  <div key={p.recipient_id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-white">{p.name}</div>
+                      <div className="text-[11px] text-slate-400">
+                        Orders: {p.total_orders} · Gross: ₹{p.gross_sales.toFixed(2)} · Net: ₹{p.net_earnings.toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-amber-400 font-semibold">Pending: ₹{p.pending_payout.toFixed(2)}</span>
+                      <span className="font-mono text-emerald-400">Paid: ₹{p.paid_payout.toFixed(2)}</span>
+                      <button
+                        type="button"
+                        disabled={p.pending_payout <= 0}
+                        onClick={() => handleSimulatePayout("pharmacy", p.recipient_id, "pay")}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold cursor-pointer"
+                      >
+                        Simulate Payout
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Delivery Partner Earnings & Simulated Payouts */}
+            <div className="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-3 text-xs">
+              <div className="font-bold text-white text-sm">Delivery Partner Payouts (DEMO)</div>
+              <div className="divide-y divide-slate-800/80">
+                {financials.delivery_analytics.map((d) => (
+                  <div key={d.recipient_id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-white">{d.name}</div>
+                      <div className="text-[11px] text-slate-400">
+                        Completed: {d.completed_deliveries} · Total Earned: ₹{d.total_earnings.toFixed(2)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-amber-400 font-semibold">Pending: ₹{d.pending_payout.toFixed(2)}</span>
+                      <span className="font-mono text-emerald-400">Paid: ₹{d.paid_payout.toFixed(2)}</span>
+                      <button
+                        type="button"
+                        disabled={d.pending_payout <= 0}
+                        onClick={() => handleSimulatePayout("delivery", d.recipient_id, "pay")}
+                        className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold cursor-pointer"
+                      >
+                        Simulate Payout
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* SECTION: Pharmacies Management */}
         <div className="space-y-4">

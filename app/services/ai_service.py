@@ -3,25 +3,28 @@ AI Ailment Assistant Service for MediApp.
 Provides triage guidance, OTC symptom assistance, emergency red-flag screening,
 and structured evidence-based clinical medication plans with live dispensary stock verification.
 """
+import os
 import re
-import requests
+import uuid
+from collections import OrderedDict
 from typing import Mapping, Any
 from app.config import Config
 
 SYSTEM_PROMPT = """
-You are the MediApp AI Clinical Ailment Assistant, a helpful and medically responsible healthcare information guide.
-Your clinical principles:
-1. EMERGENCY TRIAGE FIRST: If the user describes any red-flag symptoms such as severe crushing chest pain, radiating left arm/jaw pain, acute shortness of breath, sudden weakness/facial drooping/speech slurring (stroke signs), massive bleeding, suicidal ideation, or severe anaphylaxis:
-   IMMEDIATELY and PROMINENTLY advise the user to call emergency medical services (112 / 911 / local emergency) or proceed to the nearest emergency room immediately.
-2. OTC ONLY: You may suggest well-known, safe Over-The-Counter (OTC) symptomatic relief measures (e.g., Paracetamol for mild fever, ORS for mild dehydration, antacids for minor heartburn, throat lozenges), but you must NEVER prescribe or recommend prescription-only medications (antibiotics, steroids, opioids, psychotropics, cardiac drugs).
-3. NON-DIAGNOSTIC: Never present information as a definitive diagnosis. Frame suggestions as possibilities to discuss with a healthcare provider.
-4. LIFESTYLE & HYDRATION: Emphasize rest, fluid intake, and general non-pharmacological care.
-5. CONCISE & STRUCTURED: Keep your answers clear, empathetic, easy to read for patients, formatted into the 5 Clinical Pillars:
-   - Clinical Condition Context
-   - Non-Pharmacological Self-Care Action Plan
-   - Recommended Over-The-Counter (OTC) Regimen (with specific adult dosing and food timing)
-   - Red Flags & Urgent Emergency Warnings
-   - Physician Consultation Criteria
+You are the MediApp AI Clinical Ailment Assistant, a helpful and medically responsible healthcare information guide integrated with the MediApp Pharmacy Network.
+
+Your clinical and safety principles:
+1. EMERGENCY TRIAGE FIRST: If the user describes any red-flag symptoms (such as severe crushing chest pain, radiating left arm/jaw pain, acute shortness of breath, sudden weakness/facial drooping/speech slurring, massive bleeding, suicidal ideation, or severe anaphylaxis):
+   IMMEDIATELY advise the user to call emergency medical services (112 / 911 / 108) or go to the nearest hospital emergency room right away.
+2. CONVERSATIONAL FOLLOW-UP BEFORE MEDICATION: When a patient first describes symptoms (e.g., "I have a headache and mild fever"), DO NOT immediately prescribe or list medicines. First, ask concise, relevant follow-up questions to gather clinical context:
+   - Duration and onset of symptoms
+   - Severity and progression
+   - Associated symptoms
+   - Patient age, known drug allergies, pregnancy/breastfeeding status, existing chronic conditions (liver, kidney, heart, diabetes, asthma), and current medications
+3. NON-DIAGNOSTIC & UNCERTAINTY: Provide general health information, never definitive diagnoses. Clearly communicate uncertainty and recommend consulting a licensed physician or pharmacist when appropriate.
+4. GROUNDED IN MEDIAPP CATALOGUE ONLY: Never invent medicine names, dosages, or bioequivalence claims. Only mention Over-The-Counter (OTC) products if they are appropriate for symptomatic relief AND verified in the MediApp Catalogue Context provided to you. Never recommend prescription-only (Schedule H/X) medicines without advising professional medical evaluation. Never independently claim two medicines are bioequivalent.
+5. INTERACTION AWARENESS: Respect any Drug-Drug Interaction (DDI) warnings provided in the MediApp context and advise the patient accordingly.
+6. CLEAR STRUCTURE: Use clear, empathetic, patient-friendly markdown sections.
 """
 
 # Curated deterministic clinical guidelines for 25+ distinct medical conditions
@@ -443,154 +446,216 @@ class AIService:
                 score += 5
         return score
 
+    _CONVERSATIONS: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
+    _MAX_CONVERSATIONS = 200
+
     @classmethod
-    def query_assistant(cls, user_query: str) -> dict[str, Any]:
+    def _get_or_init_history(cls, conversation_id: str | None, client_history: list[dict] | None, new_conversation: bool) -> tuple[str, list[dict[str, str]]]:
+        if new_conversation or not conversation_id:
+            conv_id = str(uuid.uuid4())
+            cls._CONVERSATIONS[conv_id] = []
+            if len(cls._CONVERSATIONS) > cls._MAX_CONVERSATIONS:
+                cls._CONVERSATIONS.popitem(last=False)
+            return conv_id, []
+
+        if conversation_id in cls._CONVERSATIONS:
+            cls._CONVERSATIONS.move_to_end(conversation_id)
+            return conversation_id, list(cls._CONVERSATIONS[conversation_id])
+
+        # Hydrate from client-supplied history if server restarted
+        sanitized: list[dict[str, str]] = []
+        if isinstance(client_history, list):
+            for msg in client_history[-20:]:
+                role = "model" if str(msg.get("role", "")).lower() in ("model", "assistant") else "user"
+                text = str(msg.get("text") or msg.get("content") or "").strip()
+                if text:
+                    sanitized.append({"role": role, "text": text})
+        cls._CONVERSATIONS[conversation_id] = sanitized
+        return conversation_id, list(sanitized)
+
+    @classmethod
+    def _extract_catalogue_keywords(cls, text: str) -> list[str]:
+        q_lower = text.lower()
+        matched_keywords: list[str] = []
+        for _, info in CURATED_DEMO_KNOWLEDGE.items():
+            if cls._score_query_against_topic(q_lower, info) > 0:
+                matched_keywords.extend(info.get("keywords", []))
+        stopwords = {
+            "what", "should", "take", "have", "with", "this", "that", "mild", "severe",
+            "feeling", "experiencing", "please", "help", "days", "since", "today",
+            "yesterday", "about", "there", "some", "none", "never", "always", "medicine"
+        }
+        words = [w for w in re.findall(r"[a-zA-Z]{4,}", text) if w.lower() not in stopwords]
+        return list(dict.fromkeys(matched_keywords + words))[:10]
+
+    @classmethod
+    def _build_backend_context(cls, combined_text: str) -> tuple[str, list[dict], dict]:
+        keywords = cls._extract_catalogue_keywords(combined_text)
+        recs = cls.get_live_medicines_for_topic(keywords) if keywords else []
+        # Filter to OTC for AI suggestions, keep full info for grounding
+        otc_recs = [m for m in recs if not m.get("prescription_required")]
+        ddi_result = {"has_interactions": False, "interactions": []}
+        if len(otc_recs) > 1:
+            try:
+                from app.services.ddi_service import DDIService
+                ddi_result = DDIService.check_interactions_for_medicines(otc_recs)
+            except Exception:
+                pass
+
+        if otc_recs:
+            med_lines = [
+                f"- ID {m['id']}: {m['name']} | Active Ingredient: {m['generic_name']} | "
+                f"Strength: {m['strength']} | Form: {m['dosage_form']} | Price: INR {m['unit_price']} | "
+                f"Stock: {m['stock_quantity']} ({'In Stock' if m['in_stock'] else 'Out of Stock'}) | OTC"
+                for m in otc_recs
+            ]
+            ctx = "Verified MediApp OTC Catalogue Context:\n" + "\n".join(med_lines)
+        else:
+            ctx = "Verified MediApp OTC Catalogue Context: No specific matching OTC formulations queried yet."
+
+        if ddi_result.get("has_interactions"):
+            ddi_lines = [
+                f"- [{i.get('severity')}] {i.get('medicine_a')} + {i.get('medicine_b')}: {i.get('description')}"
+                for i in ddi_result.get("interactions", [])
+            ]
+            ctx += "\n\nMediApp DDI Engine Warnings:\n" + "\n".join(ddi_lines)
+
+        return ctx, otc_recs, ddi_result
+
+    @classmethod
+    def query_assistant(
+        cls,
+        user_query: str,
+        history: list[dict] | None = None,
+        conversation_id: str | None = None,
+        new_conversation: bool = False,
+    ) -> dict[str, Any]:
         """
-        Processes an ailment consultation query.
-        Dispatches to real Gemini API when configured, or reliable clinical demo knowledge base.
-        Never outputs repetitive identical boilerplate.
+        Processes an ailment consultation query using the official Google GenAI SDK.
+        Supports multi-turn conversation history, emergency red-flag screening,
+        and grounded MediApp catalogue/DDI context. Never silently falls back to preset answers.
         """
         if not user_query or not user_query.strip():
             raise ValueError("Query text cannot be empty.")
 
         clean_query = user_query.strip()
+        conv_id, conv_history = cls._get_or_init_history(conversation_id, history, new_conversation)
 
-        # 1. Screen for medical emergency flags
+        # 1. Screen for medical emergency flags immediately
         emergency_warning = cls.check_emergency_red_flags(clean_query)
         if emergency_warning:
+            conv_history.append({"role": "user", "text": clean_query})
+            conv_history.append({"role": "model", "text": emergency_warning})
+            cls._CONVERSATIONS[conv_id] = conv_history
             return {
                 "source": "emergency_triage_engine",
+                "conversation_id": conv_id,
+                "history": conv_history,
+                "is_demo": False,
                 "is_emergency": True,
                 "emergency": True,
                 "emergency_message": emergency_warning,
                 "response": emergency_warning,
                 "recommended_medicines": [],
+                "ddi_warnings": [],
                 "disclaimer": "Automated emergency red-flag alert. Immediate medical intervention required."
             }
 
-        api_key = Config.GEMINI_API_KEY
-        # 2. Real Gemini Integration (when configured in non-demo mode or with explicit key)
-        if not Config.is_demo():
-            if not api_key:
-                raise ValueError("APP_MODE is set to 'real' but GEMINI_API_KEY is not configured on the server.")
-            try:
-                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
-                payload = {
-                    "contents": [{
-                        "parts": [
-                            {"text": f"{SYSTEM_PROMPT}\n\nPatient Query: {clean_query}"}
-                        ]
-                    }],
-                    "generationConfig": {
-                        "temperature": 0.2,
-                        "maxOutputTokens": 800
-                    }
-                }
-                res = requests.post(endpoint, json=payload, timeout=12.0)
-                if res.status_code == 200:
-                    data = res.json()
-                    candidates = data.get("candidates", [])
-                    if candidates and "content" in candidates[0]:
-                        text = candidates[0]["content"]["parts"][0]["text"]
-                        words = [w for w in re.findall(r"[a-zA-Z]{4,}", clean_query) if w.lower() not in ("what", "should", "take", "have", "with", "this", "that")]
-                        recs = cls.get_live_medicines_for_topic(words or ["Paracetamol"])
-                        return {
-                            "source": "gemini_api",
-                            "is_demo": False,
-                            "is_emergency": False,
-                            "emergency": False,
-                            "emergency_message": None,
-                            "response": text,
-                            "recommended_medicines": recs,
-                            "disclaimer": "AI-generated medical summary from Google Gemini. For informational purposes only. Consult a physician for diagnosis."
-                        }
-                    raise RuntimeError("Gemini API returned response without candidate content.")
-                else:
-                    raise RuntimeError(f"Gemini API returned HTTP {res.status_code}: {res.text}")
-            except Exception as e:
-                raise RuntimeError(f"External AI Provider failure: {str(e)}")
+        # 2. Validate Gemini API key (do NOT silently fall back to preset answers)
+        api_key = (Config.GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", "")).strip()
+        if not api_key:
+            raise ValueError(
+                "GEMINI_API_KEY is not configured on the server. "
+                "Please add a valid Gemini API key to the backend .env file."
+            )
 
-        # 3. Machine Learning Ailment Classifier & Clinical Knowledge Engine
-        ml_prediction = None
+        # 3. Ground with MediApp backend catalogue and DDI engine
+        combined_user_text = " ".join([m["text"] for m in conv_history if m["role"] == "user"] + [clean_query])
+        backend_context, otc_recs, ddi_result = cls._build_backend_context(combined_user_text)
+
+        # 4. Call official Google GenAI SDK with multi-turn context and timeout
+        model_name = (Config.GEMINI_MODEL or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip()
         try:
-            from ml_models.inference import AilmentPredictor
-            ml_prediction = AilmentPredictor.get_instance().predict(clean_query)
-        except Exception:
-            ml_prediction = None
+            from google import genai
+            from google.genai import types
 
-        q_lower = clean_query.lower()
-        best_topic = None
-        best_score = 0
-
-        # Primary route: If ML model produced high-confidence prediction
-        if ml_prediction and ml_prediction.get("condition_id") in CURATED_DEMO_KNOWLEDGE and ml_prediction.get("confidence", 0) >= 0.15:
-            best_topic = ml_prediction["condition_id"]
-            best_score = ml_prediction["confidence"] * 10
-        else:
-            # Fallback regex & keyword matching
-            for key, info in CURATED_DEMO_KNOWLEDGE.items():
-                score = cls._score_query_against_topic(q_lower, info)
-                if score > best_score:
-                    best_score = score
-                    best_topic = key
-
-        if best_topic and best_score > 0:
-            info = CURATED_DEMO_KNOWLEDGE[best_topic]
-            search_keywords = info.get("keywords", [])
-            if ml_prediction and ml_prediction.get("catalog_keywords"):
-                search_keywords = list(dict.fromkeys(search_keywords + ml_prediction["catalog_keywords"]))
-            recommended_meds = cls.get_live_medicines_for_topic(search_keywords)
-
-            ml_badge = f" [AI Confidence: {ml_prediction['confidence']*100:.1f}%]" if ml_prediction and ml_prediction.get("confidence") else ""
-            formatted_response = (
-                f"### [Clinical Assessment & Plan] {info['title']}{ml_badge}\n\n"
-                f"**Clinical Context & Overview:**\n{info['clinical_overview']}\n\n"
-                f"**Non-Pharmacological Self-Care Action Plan:**\n{info['care_tips']}\n\n"
-                f"**Recommended Over-The-Counter (OTC) Regimen:**\n" +
-                "\n".join([f"- {opt}" for opt in info["otc_options"]]) +
-                f"\n\n**Red Flags & Urgent Emergency Warnings:**\n{info['red_flags']}\n\n"
-                f"**Physician Consultation Criteria:**\n{info['when_to_see_doctor']}"
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=15000),
             )
-        else:
-            # Dynamic tailored synthesis for unmapped or combined symptoms
-            target_keywords = []
-            if ml_prediction and ml_prediction.get("catalog_keywords"):
-                target_keywords = ml_prediction["catalog_keywords"]
-            if not target_keywords:
-                words = [w for w in re.findall(r"[a-zA-Z]{4,}", clean_query) if w.lower() not in ("what", "should", "take", "have", "with", "this", "that", "mild", "severe", "feeling", "experiencing", "please", "help")]
-                target_keywords = words or ["Paracetamol", "Antacid", "Zincovit", "Electral"]
-            recommended_meds = cls.get_live_medicines_for_topic(target_keywords)
-            if not recommended_meds:
-                recommended_meds = cls.get_live_medicines_for_topic(["Paracetamol", "Antacid", "Zincovit", "Electral"])
-            symptom_summary = ml_prediction.get("condition_name") if ml_prediction else "Your Described Symptoms"
-            formatted_response = (
-                f"### [Tailored Clinical Guidance] Assessment for {symptom_summary}\n\n"
-                f"**Clinical Context & Overview:**\n"
-                f"Based on your description regarding {clean_query}, our clinical triage ML model identified primary symptomatic indicators matching active formulation categories within the licensed hospital dispensary network.\n\n"
-                f"**Non-Pharmacological Self-Care Action Plan:**\n"
-                f"- Ensure adequate hydration with clean water or oral electrolyte solutions to support circulatory volume.\n"
-                f"- Enforce strict physical rest and avoid strenuous exertion or heavy meals.\n"
-                f"- Monitor your symptoms and body temperature every 4 to 6 hours.\n\n"
-                f"**Recommended Over-The-Counter (OTC) Regimen:**\n"
-                f"- For mild discomfort, consider safe, first-line non-prescription symptomatic relief.\n"
-                f"- Browse the verified dispensary formulations below matching {symptom_summary}.\n"
-                f"- Strictly adhere to the manufacturer dosing instructions on the packaging; never combine multiple products sharing the same active molecule.\n\n"
-                f"**Red Flags & Urgent Emergency Warnings:**\n"
-                f"If you develop severe crushing chest pain, difficulty breathing, sudden neurological deficits, severe unrelenting localized pain, or persistent vomiting, seek immediate emergency hospital care (call 112 / 911).\n\n"
-                f"**Physician Consultation Criteria:**\n"
-                f"If symptoms persist beyond 48 to 72 hours, progressively worsen, or do not respond to standard OTC care, please schedule an in-person consultation with a licensed medical practitioner."
+
+            contents = []
+            for turn in conv_history:
+                contents.append(
+                    types.Content(
+                        role=turn["role"],
+                        parts=[types.Part.from_text(text=turn["text"])],
+                    )
+                )
+            contents.append(
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=clean_query)],
+                )
             )
+
+            full_system_instruction = f"{SYSTEM_PROMPT}\n\n{backend_context}"
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=full_system_instruction,
+                    temperature=0.25,
+                    max_output_tokens=1024,
+                ),
+            )
+            text = (getattr(response, "text", None) or "").strip()
+            if not text:
+                raise RuntimeError("Gemini API returned an empty response.")
+        except ValueError:
+            raise
+        except Exception as e:
+            err_msg = str(e)
+            # Never leak API key if present in error string
+            if api_key and api_key in err_msg:
+                err_msg = err_msg.replace(api_key, "[REDACTED]")
+            lower_err = err_msg.lower()
+            if "api_key_invalid" in lower_err or "api key not valid" in lower_err or "401" in lower_err or "403" in lower_err:
+                raise RuntimeError(
+                    "Gemini API authentication failed: the configured GEMINI_API_KEY was rejected by Google AI. "
+                    "Please paste a valid Gemini API key into .env."
+                )
+            if "timeout" in lower_err or "timed out" in lower_err or "deadline" in lower_err:
+                raise RuntimeError("Gemini API request timed out. Please try again.")
+            raise RuntimeError(f"Gemini AI service error: {err_msg}")
+
+        # 5. Persist turn in conversation history
+        conv_history.append({"role": "user", "text": clean_query})
+        conv_history.append({"role": "model", "text": text})
+        cls._CONVERSATIONS[conv_id] = conv_history
+
+        # Only surface catalogue medicines that Gemini actually referenced in its response
+        text_lower = text.lower()
+        surfaced_meds = [
+            m for m in otc_recs
+            if m["name"].lower() in text_lower
+            or m["name"].split()[0].lower() in text_lower
+            or m["generic_name"].split()[0].lower() in text_lower
+        ]
 
         return {
-            "source": "trained_ml_classifier",
-            "is_demo": True,
+            "source": "gemini_api",
+            "model": model_name,
+            "conversation_id": conv_id,
+            "history": conv_history,
+            "is_demo": False,
             "is_emergency": False,
             "emergency": False,
             "emergency_message": None,
-            "response": formatted_response,
-            "recommended_medicines": recommended_meds,
-            "ml_prediction": ml_prediction,
-            "disclaimer": "Clinical guidance powered by the MediApp Medical Knowledge & ML Engine. Provided for informational and triage purposes. Consult a licensed physician for definitive diagnosis."
+            "response": text,
+            "recommended_medicines": surfaced_meds,
+            "ddi_warnings": ddi_result.get("interactions", []) if surfaced_meds else [],
+            "disclaimer": "AI-generated health guidance from Google Gemini grounded in MediApp's catalogue. Informational only; consult a licensed physician for diagnosis."
         }
 
     @classmethod

@@ -93,6 +93,7 @@ def upload_prescription():
     rx_id = cur.lastrowid
 
     extracted_meds = ocr_result.get("extracted_medicines", [])
+    structured_items = ocr_result.get("structured_items", [])
     ocr_status = "unreadable" if ocr_result.get("provider") == "unreadable" else "processed"
     return jsonify({
         "status": "success",
@@ -100,6 +101,10 @@ def upload_prescription():
         "prescription_id": rx_id,
         "ocr_status": ocr_status,
         "detected_medicines": extracted_meds,
+        "structured_items": structured_items,
+        "raw_text": ocr_result.get("raw_text", ""),
+        "ocr_confidence": ocr_result.get("confidence", 0.0),
+        "ocr_provider": ocr_result.get("provider"),
         "prescription": {
             "id": rx_id,
             "original_filename": original_name,
@@ -110,6 +115,7 @@ def upload_prescription():
             "prescription_date": ocr_result.get("prescription_date"),
             "extracted_medicines": extracted_meds,
             "detected_medicines": extracted_meds,
+            "structured_items": structured_items,
             "ocr_confidence": ocr_result.get("confidence", 0.0),
             "ocr_provider": ocr_result.get("provider")
         }

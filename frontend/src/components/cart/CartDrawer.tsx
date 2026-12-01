@@ -20,8 +20,22 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
   const [userPrescriptions, setUserPrescriptions] = useState<Prescription[]>([]);
   const [selectedRxId, setSelectedRxId] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [orderSuccess, setOrderSuccess] = useState<string | null>(null);
+  const [orderSuccess, setOrderSuccess] = useState<{ orderNumber: string; txnRef?: string } | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [pendingPayment, setPendingPayment] = useState<{
+    orderId: string | number;
+    orderNumber: string;
+    totalAmount: number;
+    paymentMethod: "UPI" | "CARD";
+  } | null>(() => {
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = localStorage.getItem("mediapp_pending_payment");
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
 
   const items = cart?.items || [];
   const pricing = cart?.pricing || { subtotal: 0, delivery_fee: 0, tax: 0, discount: 0, total: 0 };
@@ -98,29 +112,73 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
         payment_method: paymentMethod,
         prescription_id: hasRx && selectedRxId ? selectedRxId : undefined,
       });
-      const orderNum = res.order_number || res.order?.order_number || `ORD-${res.order_id || res.order?.id}`;
-      const orderId = res.order_id || res.order?.id || 1;
+      const orderNum = String(res.order_number || res.order?.order_number || res.order_id || res.order?.id);
+      const orderId = res.order_id || res.order?.id || orderNum;
+      const backendTotal = Number(res.total_amount ?? res.order?.total_amount ?? pricing.total);
 
-      // Execute authorized digital payment verification for non-COD payment modes (fail-closed)
       if (paymentMethod === "UPI" || paymentMethod === "CARD") {
         await api.payments.createOrder(orderId);
-        await api.payments.verify(orderId, {
-          razorpay_payment_id: `pay_sim_${Date.now()}`,
-          razorpay_order_id: `order_sim_${orderId}`,
-          razorpay_signature: "sig_verified_autorun",
-        });
+        const pendingObj = {
+          orderId,
+          orderNumber: orderNum,
+          totalAmount: backendTotal,
+          paymentMethod,
+        };
+        setPendingPayment(pendingObj);
+        if (typeof window !== "undefined") {
+          localStorage.setItem("mediapp_pending_payment", JSON.stringify(pendingObj));
+        }
+        await clearCart();
+        return;
       }
 
-      setOrderSuccess(orderNum);
+      setOrderSuccess({ orderNumber: orderNum });
       await clearCart();
-      if (onOrderPlaced) onOrderPlaced(orderId);
+      if (onOrderPlaced) onOrderPlaced(Number(orderId) || 1);
       setTimeout(() => {
         setOrderSuccess(null);
         setIsOpen(false);
       }, 2500);
     } catch (err: unknown) {
       setCheckoutError(err instanceof Error ? err.message : "Checkout failed");
-      setTimeout(() => setCheckoutError(null), 4000);
+      setTimeout(() => setCheckoutError(null), 5000);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSimulatedPayment = async (outcome: "success" | "failed" | "cancelled") => {
+    if (!pendingPayment) return;
+    setIsSubmitting(true);
+    setCheckoutError(null);
+    try {
+      const verifyRes = await api.payments.verify(pendingPayment.orderId, {
+        status: outcome,
+        payment_method: `DEMO_${pendingPayment.paymentMethod}`,
+        amount: pendingPayment.totalAmount,
+      });
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("mediapp_pending_payment");
+      }
+      const txnRef = (verifyRes as unknown as { transaction_reference?: string }).transaction_reference;
+      const ordNum = pendingPayment.orderNumber;
+      const ordId = pendingPayment.orderId;
+      setPendingPayment(null);
+      setOrderSuccess({ orderNumber: ordNum, txnRef });
+      if (onOrderPlaced) onOrderPlaced(Number(ordId) || 1);
+      setTimeout(() => {
+        setOrderSuccess(null);
+        setIsOpen(false);
+      }, 3000);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Simulated payment did not complete.";
+      setCheckoutError(msg);
+      if (outcome === "cancelled") {
+        if (typeof window !== "undefined") {
+          localStorage.removeItem("mediapp_pending_payment");
+        }
+        setPendingPayment(null);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -165,14 +223,81 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
 
           {/* Body Content */}
           <div className="flex-1 overflow-y-auto p-6 space-y-4">
-            {orderSuccess ? (
+            {pendingPayment ? (
+              <div className="p-5 rounded-2xl border border-sky-500/40 bg-sky-500/5 space-y-4 my-4">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                    DEMO PAYMENT MODE — Simulation Only
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-500">No real charge</span>
+                </div>
+                <div className="space-y-1">
+                  <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                    Complete Simulated Payment
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Backend-verified order total ready for simulated {pendingPayment.paymentMethod} authorization.
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Order ID</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-slate-100">{pendingPayment.orderNumber}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Method</span>
+                    <span className="font-semibold text-sky-600 dark:text-sky-400">DEMO {pendingPayment.paymentMethod}</span>
+                  </div>
+                  <div className="flex justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-sm font-extrabold">
+                    <span className="text-slate-700 dark:text-slate-300">Total Amount</span>
+                    <span className="text-emerald-600 dark:text-emerald-400">₹{pendingPayment.totalAmount.toFixed(2)}</span>
+                  </div>
+                </div>
+                {checkoutError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-xs font-semibold text-rose-700 dark:text-rose-400">
+                    {checkoutError}
+                  </div>
+                )}
+                <div className="space-y-2 pt-1">
+                  <button
+                    id="btn-demo-pay-success"
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => handleSimulatedPayment("success")}
+                    className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {isSubmitting ? "Processing..." : "Simulate Payment Success (DEMO)"}
+                  </button>
+                  <button
+                    id="btn-demo-pay-fail"
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => handleSimulatedPayment("failed")}
+                    className="w-full py-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-white font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    Simulate Payment Failure (DEMO)
+                  </button>
+                  <button
+                    id="btn-demo-pay-cancel"
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => handleSimulatedPayment("cancelled")}
+                    className="w-full py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 font-semibold text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel Payment
+                  </button>
+                </div>
+              </div>
+            ) : orderSuccess ? (
               <div className="p-6 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-center space-y-3 my-12">
                 <ShieldCheck className="h-12 w-12 text-emerald-500 mx-auto" />
                 <h3 className="text-lg font-bold text-emerald-800 dark:text-emerald-300">
                   Order Successfully Dispatched!
                 </h3>
                 <p className="text-xs text-emerald-700 dark:text-emerald-400">
-                  Order Reference: <strong>{orderSuccess}</strong>. Pharmacist review and cold-chain pack scheduled.
+                  Order Reference: <strong>{orderSuccess.orderNumber}</strong>
+                  {orderSuccess.txnRef ? <> · Txn: <span className="font-mono">{orderSuccess.txnRef}</span></> : null}.
+                  Pharmacist review and cold-chain pack scheduled.
                 </p>
                 <div className="pt-2">
                   <button
@@ -371,7 +496,7 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
                       }`}
                     >
                       <Banknote className="h-4 w-4 mb-1 text-sky-600 dark:text-sky-400" />
-                      <span>COD</span>
+                      <span>COD (DEMO)</span>
                     </button>
                     <button
                       type="button"
@@ -383,7 +508,7 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
                       }`}
                     >
                       <Smartphone className="h-4 w-4 mb-1 text-sky-600 dark:text-sky-400" />
-                      <span>UPI</span>
+                      <span>UPI (DEMO)</span>
                     </button>
                     <button
                       type="button"
@@ -395,7 +520,7 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
                       }`}
                     >
                       <CreditCard className="h-4 w-4 mb-1 text-sky-600 dark:text-sky-400" />
-                      <span>Card</span>
+                      <span>Card (DEMO)</span>
                     </button>
                   </div>
 
@@ -419,7 +544,7 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
           </div>
 
           {/* Footer & Totals */}
-          {items.length > 0 && !orderSuccess && (
+          {items.length > 0 && !orderSuccess && !pendingPayment && (
             <div className="p-6 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/60 space-y-3">
               <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-400">
                 <div className="flex justify-between">

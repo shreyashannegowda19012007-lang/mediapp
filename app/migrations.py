@@ -4,32 +4,114 @@ Tracks schema versions and applies incremental database modifications safely.
 """
 from app.database import get_connection, init_db
 
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 MIGRATIONS = {
-    1: "Initial schema creation with core tables, foreign keys, and indexes"
+    1: "Initial schema creation with core tables, foreign keys, and indexes",
+    2: "Add demo financial ledger, settings, pharmacy earnings, delivery earnings, and payout transactions",
 }
+
+
+def _apply_v2(cur):
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS financial_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute(
+        "INSERT OR IGNORE INTO financial_settings (key, value) VALUES ('commission_rate_pct', '12.0')"
+    )
+    cur.execute(
+        "INSERT OR IGNORE INTO financial_settings (key, value) VALUES ('delivery_payout_per_order', '30.0')"
+    )
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS payout_transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            payout_reference TEXT UNIQUE NOT NULL,
+            recipient_type TEXT NOT NULL CHECK(recipient_type IN ('pharmacy', 'delivery')),
+            recipient_id INTEGER NOT NULL,
+            amount_paise INTEGER NOT NULL CHECK(amount_paise > 0),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'paid', 'failed', 'reversed')),
+            approved_by INTEGER REFERENCES users(id),
+            paid_by INTEGER REFERENCES users(id),
+            notes TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            paid_at TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS pharmacy_earnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id TEXT UNIQUE NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            pharmacy_id INTEGER NOT NULL REFERENCES pharmacies(id),
+            gross_sales_paise INTEGER NOT NULL CHECK(gross_sales_paise >= 0),
+            commission_rate_bps INTEGER NOT NULL CHECK(commission_rate_bps >= 0),
+            platform_commission_paise INTEGER NOT NULL CHECK(platform_commission_paise >= 0),
+            net_earnings_paise INTEGER NOT NULL CHECK(net_earnings_paise >= 0),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'paid', 'failed', 'reversed')),
+            payout_id INTEGER REFERENCES payout_transactions(id),
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS delivery_earnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id TEXT UNIQUE NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+            delivery_person_id INTEGER NOT NULL REFERENCES users(id),
+            payout_amount_paise INTEGER NOT NULL CHECK(payout_amount_paise >= 0),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'paid', 'failed', 'reversed')),
+            payout_id INTEGER REFERENCES payout_transactions(id),
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS financial_ledger_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entry_type TEXT NOT NULL CHECK(entry_type IN (
+                'CUSTOMER_PAYMENT', 'PAYMENT_REFUND', 'PHARMACY_EARNING',
+                'PHARMACY_REVERSAL', 'DELIVERY_EARNING', 'DELIVERY_REVERSAL',
+                'PAYOUT_DISBURSEMENT'
+            )),
+            order_id TEXT REFERENCES orders(id),
+            payout_id INTEGER REFERENCES payout_transactions(id),
+            entity_type TEXT NOT NULL,
+            entity_id INTEGER NOT NULL,
+            amount_paise INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
 
 def apply_migrations(db_path: str = None):
     """Checks schema_migrations and applies any outstanding migrations."""
     init_db(db_path)
     conn = get_connection(db_path)
     cur = conn.cursor()
-    
+
     cur.execute("SELECT version FROM schema_migrations")
     applied_versions = {row[0] for row in cur.fetchall()}
-    
+
     for version, desc in sorted(MIGRATIONS.items()):
         if version not in applied_versions:
-            # Migration logic can be executed here
+            if version == 2:
+                _apply_v2(cur)
             cur.execute(
                 "INSERT INTO schema_migrations (version, description) VALUES (?, ?)",
                 (version, desc)
             )
             print(f"Applied migration {version}: {desc}")
-            
+
+    # Ensure financial tables exist even if migration marker was already present
+    _apply_v2(cur)
+
     conn.commit()
     conn.close()
+
 
 if __name__ == "__main__":
     apply_migrations()

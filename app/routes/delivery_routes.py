@@ -421,3 +421,23 @@ def get_delivery_history():
         LIMIT 30
     """, (user_id,))
     return jsonify({"status": "success", "history": [dict(o) for o in orders]})
+
+
+@delivery_bp.route("/earnings", methods=["GET"])
+@login_required
+@roles_required("delivery", "admin")
+def get_delivery_earnings():
+    """Returns database-derived delivery earnings, completed/accepted/rejected counts, and payout history."""
+    try:
+        check_delivery_authorization()
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    user_id = session["user_id"]
+    if session.get("role") == "admin" and request.args.get("delivery_person_id", type=int):
+        user_id = request.args.get("delivery_person_id", type=int)
+    from app.services.financial_service import FinancialService
+    return jsonify({
+        "status": "success",
+        "delivery_person_id": user_id,
+        "financials": FinancialService.get_delivery_financials(user_id),
+    })

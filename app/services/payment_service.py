@@ -43,14 +43,17 @@ class DemoPaymentProvider(PaymentProvider):
         }
 
     def verify_payment(self, payload: Mapping[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-        status = payload.get("status", "success")
+        status = str(payload.get("status", "success")).lower().strip()
         order_id = payload.get("order_id")
-        
+        payment_method = str(payload.get("payment_method") or payload.get("method") or "DEMO_UPI").upper()
+
+        if status == "cancelled":
+            return False, "", {"error": "Simulated payment was cancelled by the customer.", "cancelled": True, "payment_method": payment_method, "mode": "demo"}
         if status != "success":
-            return False, "", {"error": "Payment simulation indicated failure."}
-            
+            return False, "", {"error": "Simulated payment failed (DEMO failure selected).", "payment_method": payment_method, "mode": "demo"}
+
         txn_ref = payload.get("transaction_reference") or f"DEMO_TXN_{order_id}_{secrets.token_hex(4).upper()}"
-        return True, txn_ref, {"mode": "demo", "simulated": True}
+        return True, txn_ref, {"mode": "demo", "simulated": True, "payment_method": payment_method}
 
 
 class RazorpayPaymentProvider(PaymentProvider):
@@ -194,11 +197,24 @@ class PaymentService:
                 # Idempotent response if already processed
                 return {"status": "success", "message": "Order was already marked as paid.", "order_id": order_id}
 
+            # Verify client-supplied amount if provided (never trust browser totals)
+            if payload.get("amount") is not None:
+                try:
+                    supplied_amt = round(float(payload["amount"]), 2)
+                    expected_amt = round(float(order["total_amount"]), 2)
+                    if abs(supplied_amt - expected_amt) > 0.01:
+                        raise ValueError(f"Payment amount mismatch: expected INR {expected_amt:.2f}, got INR {supplied_amt:.2f}.")
+                except (TypeError, ValueError) as amt_err:
+                    if "mismatch" in str(amt_err):
+                        raise
+                    raise ValueError("Invalid payment amount supplied.")
+
             provider = cls.get_provider()
-            is_valid, txn_ref, details = provider.verify_payment(payload)
+            is_valid, txn_ref, details = provider.verify_payment({**dict(payload), "order_id": order_id})
 
             cur = conn.cursor()
             if not is_valid:
+                is_cancelled = bool(details.get("cancelled"))
                 cur.execute("""
                     INSERT INTO payments (order_id, provider, amount, currency, status, transaction_reference, raw_response_json)
                     VALUES (?, ?, ?, ?, 'failed', ?, ?)
@@ -207,10 +223,11 @@ class PaymentService:
                     "demo" if Config.is_demo() else "razorpay",
                     order["total_amount"],
                     order["currency"],
-                    f"FAILED_{order_id}_{secrets.token_hex(4)}",
+                    f"{'CANCEL' if is_cancelled else 'FAILED'}_{order_id}_{secrets.token_hex(4)}",
                     json.dumps(details)
                 ))
-                cur.execute("UPDATE orders SET payment_status = 'failed' WHERE id = ?", (order_id,))
+                if not is_cancelled:
+                    cur.execute("UPDATE orders SET payment_status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?", (order_id,))
                 raise ValueError(details.get("error", "Payment verification failed."))
 
             # Check for duplicate transaction reference
@@ -247,15 +264,28 @@ class PaymentService:
                 WHERE id = ?
             """, (order_id,))
 
+            # Record in authoritative financial ledger
+            from app.services.financial_service import FinancialService
+            FinancialService.record_customer_payment(
+                order_id=order_id,
+                customer_id=order["customer_id"],
+                amount_rupees=float(order["total_amount"]),
+                payment_method=str(details.get("payment_method") or payload.get("payment_method") or "DEMO_UPI"),
+                txn_ref=txn_ref,
+                conn=conn,
+            )
+
             # Add status history
             cur.execute("""
                 INSERT INTO order_status_history (order_id, from_status, to_status, changed_by_user_id, role, notes)
                 VALUES (?, ?, ?, ?, 'customer', ?)
-            """, (order_id, order["order_status"], order["order_status"], order["customer_id"], f"Payment confirmed ({txn_ref})"))
+            """, (order_id, order["order_status"], order["order_status"], order["customer_id"], f"Simulated DEMO payment confirmed ({txn_ref})"))
 
         return {
             "status": "success",
-            "message": "Payment verified and recorded successfully.",
+            "message": "Simulated DEMO payment verified and recorded successfully.",
             "order_id": order_id,
-            "transaction_reference": txn_ref
+            "transaction_reference": txn_ref,
+            "payment_method": details.get("payment_method", "DEMO_UPI"),
+            "demo_mode": Config.is_demo(),
         }
