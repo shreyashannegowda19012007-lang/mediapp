@@ -1,2916 +1,1563 @@
 """
 MediApp — Licensed Clinical Pharmacy & Cold-Chain Logistics Hub
-Production Cloud Deployment for Streamlit Cloud (medi-app.streamlit.app)
-Delivers 100% pixel-perfect visual and functional parity with localhost Next.js 16:
-- Deep Navys, Crisp Surfaces, Clinical Emerald (OTC/Verified), Amber (Rx/Warning), Cyan (Cold-Chain)
-- Zero Emojis (100% Lucide vector clinical icons)
-- 4 Isolated Portals: Customer, Pharmacy Partner, Admin, Delivery Partner
-- Landing Page with 4 Individual Google Sign-In Portal Cards & Working Session Sign Out
-- Customer Portal with 3 Localhost-Exact Tabs:
-    1. A-Z Brand Search (Full 1,250+ catalogue, Global Search with Auto-Reset, Cheaper Generic Callouts)
-    2. AI Prescription Scanner (Fuzzy OCR, Live Laser Beam Animation, DDI Screening, Add All to Cart)
-    3. AI Ailment Specialist (10 Quick Chips, Symptom Triage, 5 Pillars, Emergency 112/911 Alert, Stock Linkage)
-- Pharmacist Verification Desk & Live Dispensary Inventory Stepper
-- Logistics Fleet Command & Cold-Chain IoT Telemetry (2°C - 8°C Monitored)
-- Hospital Analytics with Real SQLite Pharmacies, Orders & Moderation Controls
-- Slide-Over Cart Drawer with Live DDI Screening & Order/OTP Generation
+Complete Streamlit Parity Mirror of the Local Next.js + Flask Reference Application.
+Connects directly to the authoritative Flask app (app/__init__.py) and SQLite database
+with full RBAC, Google OAuth (Customer), Credential Auth (Pharmacy, Delivery, Admin),
+Real-Time Event Polling, OCR Prescription Scanning, AI Ailment Specialist, and 4 Portals.
 """
+from __future__ import annotations
+
 import html
-import json
+import io
 import os
-import secrets
 import urllib.parse
+from typing import Any
+
 import requests
 import streamlit as st
-import streamlit.components.v1 as components
+from dotenv import load_dotenv
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+load_dotenv()
 
-# Set Page Config
 st.set_page_config(
-    page_title="MediApp — Licensed Clinical Pharmacy & Cold-Chain Logistics",
-    page_icon="https://img.icons8.com/color/96/caduceus.png",
+    page_title="MediApp Clinical Network",
+    page_icon="M",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
+# ---------------------------------------------------------------------------
+# 1. Authoritative Backend Initialization (Single Source of Truth)
+# ---------------------------------------------------------------------------
+@st.cache_resource
+def get_flask_app():
+    from app import create_app
+    from app.migrations import apply_migrations
+    from app.seed import seed_database
 
-def _safe_json(data) -> str:
-    """Serialize data safely for inline <script> embedding without XSS breakouts."""
-    return (
-        json.dumps(data)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
+    apply_migrations()
+    seed_database()
+    return create_app()
+
+
+def _detect_streamlit_origin() -> str:
+    explicit = os.getenv("STREAMLIT_GOOGLE_REDIRECT_URI", "").strip()
+    if explicit:
+        parsed = urllib.parse.urlparse(explicit)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        headers = st.context.headers
+        host = headers.get("Host") or headers.get("X-Forwarded-Host") or ""
+        proto = headers.get("X-Forwarded-Proto") or ("https" if "streamlit.app" in host else "http")
+        if host:
+            return f"{proto}://{host}"
+    except Exception:
+        pass
+    return "http://localhost:8501"
+
+
+def api_call(
+    method: str,
+    path: str,
+    json_data: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+    files: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Executes a request against the authoritative Flask backend using the session Bearer token."""
+    flask_app = get_flask_app()
+    headers: dict[str, str] = {}
+    token = st.session_state.get("auth_token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    with flask_app.test_client() as client:
+        kwargs: dict[str, Any] = {"headers": headers}
+        if params:
+            kwargs["query_string"] = params
+        if files:
+            form_data = dict(data or {})
+            for key, (fname, fbytes, fmime) in files.items():
+                form_data[key] = (io.BytesIO(fbytes), fname, fmime)
+            kwargs["data"] = form_data
+            kwargs["content_type"] = "multipart/form-data"
+        elif json_data is not None:
+            kwargs["json"] = json_data
+        elif data is not None:
+            kwargs["data"] = data
+
+        resp = getattr(client, method.lower())(path, **kwargs)
+        try:
+            payload = resp.get_json(silent=True) or {}
+        except Exception:
+            payload = {}
+        return resp.status_code, payload
+
+
+def init_session_state():
+    defaults: dict[str, Any] = {
+        "portal": "landing",
+        "auth_token": None,
+        "user": None,
+        "auth_notice": None,
+        "live_notice": None,
+        "last_event_id": 0,
+        "cart_open": False,
+        "pending_cart_action": None,
+        "customer_tab": "A-Z Brand Search",
+        "cust_search_q": "",
+        "cust_category": "All",
+        "scan_result": None,
+        "ailment_result": None,
+        "selected_order_detail_id": None,
+        "pharmacy_view": "Orders",
+        "pharmacy_order_subtab": "New Orders",
+        "delivery_tab": "Available Orders",
+        "admin_tab": "Analytics Dashboard",
+        "admin_timeframe": "all",
+        "admin_selected_order_id": None,
+        "admin_show_add_pharmacy": False,
+        "admin_reset_pharmacy_target": None,
+        "admin_show_add_delivery": False,
+        "admin_reset_delivery_target": None,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+init_session_state()
+
+
+def restore_session_from_token():
+    if st.session_state.get("auth_token") and not st.session_state.get("user"):
+        code, payload = api_call("get", "/api/auth/session")
+        if code == 200 and payload.get("authenticated") and payload.get("user"):
+            st.session_state["user"] = payload["user"]
+        else:
+            st.session_state["auth_token"] = None
+            st.session_state["user"] = None
+
+
+def handle_query_params():
+    qp = st.query_params
+    portal_qp = qp.get("portal")
+    if portal_qp in ("landing", "customer", "pharmacy", "delivery", "admin"):
+        st.session_state["portal"] = portal_qp
+
+    if "auth_error" in qp:
+        st.session_state["auth_notice"] = str(qp.get("auth_error"))
+        qp.clear()
+        return
+
+    if "token" in qp and qp.get("login_success") == "1":
+        st.session_state["auth_token"] = str(qp.get("token"))
+        role = str(qp.get("role") or "customer")
+        if role in ("customer", "pharmacy", "delivery", "admin"):
+            st.session_state["portal"] = role
+        restore_session_from_token()
+        pending = st.session_state.get("pending_cart_action")
+        if pending and st.session_state.get("user"):
+            api_call("post", "/api/cart/items", json_data={"medicine_id": pending["medicine_id"], "quantity": 1})
+            st.session_state["live_notice"] = f"Added {pending.get('name', 'medicine')} to your cart."
+            st.session_state["pending_cart_action"] = None
+        qp.clear()
+        return
+
+    # Direct Google OAuth callback when redirect_uri points to Streamlit root
+    if "code" in qp and "state" in qp:
+        code_val = str(qp.get("code"))
+        state_val = str(qp.get("state"))
+        flask_app = get_flask_app()
+        with flask_app.test_client() as client:
+            resp = client.get(f"/api/auth/google/callback?code={urllib.parse.quote(code_val)}&state={urllib.parse.quote(state_val)}")
+            loc = resp.headers.get("Location", "")
+        qp.clear()
+        if "token=" in loc:
+            parsed = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+            st.session_state["auth_token"] = parsed.get("token", [None])[0]
+            role = parsed.get("role", ["customer"])[0]
+            if role in ("customer", "pharmacy", "delivery", "admin"):
+                st.session_state["portal"] = role
+            restore_session_from_token()
+        elif "auth_error=" in loc:
+            parsed = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+            st.session_state["auth_notice"] = parsed.get("auth_error", ["Google login failed"])[0]
+        st.rerun()
+
+
+restore_session_from_token()
+handle_query_params()
+
+
+def sign_out():
+    api_call("post", "/api/auth/logout")
+    st.session_state["auth_token"] = None
+    st.session_state["user"] = None
+    st.session_state["live_notice"] = None
+    st.session_state["last_event_id"] = 0
+    st.rerun()
+
+
+def start_customer_google_login():
+    origin = _detect_streamlit_origin()
+    code, payload = api_call("get", "/api/auth/google/url", params={"origin": origin, "role": "customer"})
+    if code == 200 and payload.get("url"):
+        url = str(payload["url"])
+        # If demo-callback URL is returned by backend in DEMO mode, execute it directly in-process
+        if "/api/auth/google/demo-callback" in url:
+            parsed = urllib.parse.urlparse(url)
+            flask_app = get_flask_app()
+            with flask_app.test_client() as client:
+                cb = client.get(f"{parsed.path}?{parsed.query}")
+                loc = cb.headers.get("Location", "")
+            if "token=" in loc:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+                st.session_state["auth_token"] = qs.get("token", [None])[0]
+                restore_session_from_token()
+                pending = st.session_state.get("pending_cart_action")
+                if pending and st.session_state.get("user"):
+                    api_call("post", "/api/cart/items", json_data={"medicine_id": pending["medicine_id"], "quantity": 1})
+                    st.session_state["live_notice"] = f"Added {pending.get('name', 'medicine')} to your cart."
+                    st.session_state["pending_cart_action"] = None
+                st.rerun()
+            else:
+                st.session_state["auth_notice"] = "Unable to complete Google Sign-In."
+                st.rerun()
+        else:
+            st.markdown(
+                f'<meta http-equiv="refresh" content="0;url={html.escape(url)}">',
+                unsafe_allow_html=True,
+            )
+            st.link_button("Continue to Google Sign-In", url, type="primary")
+    else:
+        st.error(payload.get("error", "Google Sign-In is unavailable."))
+
+
+# ---------------------------------------------------------------------------
+# 2. Clinical Trust Dark Theme CSS (Exact Localhost Visual System)
+# ---------------------------------------------------------------------------
+def inject_clinical_css():
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
+        :root {
+            --bg-canvas: #070b14;
+            --bg-surface: #0b1220;
+            --bg-card: #0c1220;
+            --border-subtle: #1e293b;
+            --text-primary: #f8fafc;
+            --text-muted: #94a3b8;
+            --accent-cyan: #22d3ee;
+            --accent-sky: #0284c7;
+            --accent-emerald: #10b981;
+            --accent-amber: #f59e0b;
+            --accent-rose: #f43f5e;
+            --accent-indigo: #6366f1;
+        }
+        html, body, [data-testid="stAppViewContainer"], .main {
+            background-color: #070b14 !important;
+            background-image:
+                radial-gradient(circle at 12% 24%, rgba(126, 34, 206, 0.14), transparent 38%),
+                radial-gradient(circle at 88% 24%, rgba(5, 150, 105, 0.12), transparent 38%),
+                radial-gradient(circle at 50% 85%, rgba(8, 145, 178, 0.08), transparent 45%) !important;
+            color: #f1f5f9 !important;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        }
+        [data-testid="stHeader"], #MainMenu, footer { display: none !important; }
+        .block-container {
+            max-width: 1280px !important;
+            padding-top: 1.25rem !important;
+            padding-bottom: 2.5rem !important;
+        }
+        .medi-card {
+            background: #0b1220;
+            border: 1px solid #1e293b;
+            border-radius: 16px;
+            padding: 1.25rem;
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+            margin-bottom: 0.75rem;
+        }
+        .medi-kpi {
+            background: #0c1220;
+            border: 1px solid #1e293b;
+            border-radius: 14px;
+            padding: 1rem 1.15rem;
+        }
+        .medi-kpi-label {
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #94a3b8;
+            margin-bottom: 0.35rem;
+        }
+        .medi-kpi-value {
+            font-size: 1.45rem;
+            font-weight: 800;
+            color: #ffffff;
+        }
+        .badge {
+            display: inline-block;
+            padding: 2px 9px;
+            border-radius: 9999px;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
+        }
+        .badge-emerald { background: rgba(16,185,129,0.12); color: #34d399; border: 1px solid rgba(16,185,129,0.28); }
+        .badge-amber { background: rgba(245,158,11,0.12); color: #fbbf24; border: 1px solid rgba(245,158,11,0.3); }
+        .badge-cyan { background: rgba(34,211,238,0.12); color: #22d3ee; border: 1px solid rgba(34,211,238,0.3); }
+        .badge-rose { background: rgba(244,63,94,0.12); color: #fb7185; border: 1px solid rgba(244,63,94,0.3); }
+        .badge-indigo { background: rgba(99,102,241,0.14); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.3); }
+        .badge-slate { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.22); }
+        .stButton > button {
+            border-radius: 10px !important;
+            font-weight: 600 !important;
+            font-size: 0.82rem !important;
+            border: 1px solid #1e293b !important;
+            background-color: #0f172a !important;
+            color: #e2e8f0 !important;
+            transition: all 0.15s ease !important;
+        }
+        .stButton > button:hover {
+            border-color: #0284c7 !important;
+            color: #ffffff !important;
+        }
+        .stButton > button[kind="primary"] {
+            background-color: #0284c7 !important;
+            border-color: #0284c7 !important;
+            color: #ffffff !important;
+        }
+        .stButton > button[kind="primary"]:hover {
+            background-color: #0369a1 !important;
+        }
+        input, textarea, select, [data-baseweb="input"] input, [data-baseweb="select"] > div {
+            background-color: #0f172a !important;
+            color: #f8fafc !important;
+            border-color: #334155 !important;
+            border-radius: 10px !important;
+        }
+        [data-testid="stTabs"] button[role="tab"] {
+            background: #0b1220 !important;
+            border: 1px solid #1e293b !important;
+            border-radius: 10px !important;
+            color: #94a3b8 !important;
+            font-weight: 600 !important;
+            padding: 0.45rem 0.9rem !important;
+            margin-right: 0.35rem !important;
+        }
+        [data-testid="stTabs"] button[aria-selected="true"] {
+            background: #0284c7 !important;
+            border-color: #0284c7 !important;
+            color: #ffffff !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
 
-# 1. Initialize SQLite Database & Seeding cleanly
-@st.cache_resource
-def init_backend():
-    try:
-        from app.migrations import apply_migrations
-        from app.seed import seed_database
-        apply_migrations()
-        seed_database()
-        return True
-    except Exception as e:
-        st.error(f"Database initialization error: {e}")
-        return False
+inject_clinical_css()
 
 
-init_backend()
+def render_html(markup: str):
+    """Renders raw HTML without CommonMark 4-space code-block indentation issues."""
+    cleaned = "\n".join(line.lstrip() for line in markup.splitlines() if line.strip())
+    st.markdown(cleaned, unsafe_allow_html=True)
 
 
-@st.cache_data(ttl=120)
-def load_clinical_data():
-    """Load medicines (with aggregated stock/price), pharmacies, orders, DDI rules, and AI knowledge."""
-    from app.database import get_connection
-
-    conn = get_connection()
-    try:
-        cur = conn.cursor()
-        raw_medicines = cur.execute("""
-            SELECT
-                m.id,
-                m.name,
-                m.generic_name,
-                m.dosage_form,
-                m.strength,
-                m.category,
-                m.manufacturer,
-                m.mrp,
-                m.prescription_required,
-                m.uses,
-                m.requires_cold_chain,
-                COALESCE(SUM(pi.stock_quantity), 25) AS stock_units,
-                COALESCE(MIN(pi.unit_price), m.mrp) AS unit_price
-            FROM medicines m
-            LEFT JOIN pharmacy_inventory pi
-                ON m.id = pi.medicine_id AND pi.is_available = 1
-            GROUP BY m.id
-            ORDER BY m.name ASC
-        """).fetchall()
-        medicines = [dict(row) for row in raw_medicines]
-
-        raw_pharmacies = cur.execute("""
-            SELECT id, name, license_number, address, city, status, rating
-            FROM pharmacies
-            ORDER BY id ASC
-        """).fetchall()
-        pharmacies = [dict(row) for row in raw_pharmacies]
-
-        raw_orders = cur.execute("""
-            SELECT
-                o.id,
-                o.total_amount,
-                o.order_status,
-                o.created_at,
-                o.delivery_otp,
-                COALESCE(p.name, 'Apollo Pharmacy - Indiranagar') AS pharmacy_name,
-                COALESCE(p.city, 'Bengaluru') AS pharmacy_city
-            FROM orders o
-            LEFT JOIN pharmacies p ON o.pharmacy_id = p.id
-            ORDER BY o.created_at DESC, o.id DESC
-            LIMIT 25
-        """).fetchall()
-        orders = [dict(row) for row in raw_orders]
-    finally:
-        conn.close()
-
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    ddi_rules = []
-    ddi_path = os.path.join(base_dir, "app", "data", "ddi_rules.json")
-    if os.path.exists(ddi_path):
-        try:
-            with open(ddi_path, "r", encoding="utf-8") as f:
-                ddi_rules = json.load(f)
-        except Exception:
-            ddi_rules = []
-
-    ailment_kb = {}
-    kb_path = os.path.join(base_dir, "app", "models", "ailment_knowledge.json")
-    if os.path.exists(kb_path):
-        try:
-            with open(kb_path, "r", encoding="utf-8") as f:
-                raw_kb = json.load(f)
-            for key, val in raw_kb.items():
-                ailment_kb[key] = {
-                    "key": key,
-                    "title": val.get("title", key),
-                    "category": val.get("category", "General"),
-                    "urgency": val.get("urgency", "nominal"),
-                    "symptoms": val.get("symptoms", [])[:6],
-                    "context": val.get("context", ""),
-                    "self_care": val.get("self_care", []),
-                    "otc_regimen": val.get("otc_regimen", []),
-                    "red_flags": val.get("red_flags", []),
-                    "referral": val.get("referral", ""),
-                    "inventory_keywords": val.get("inventory_keywords", []),
-                }
-        except Exception:
-            ailment_kb = {}
-
-    return medicines, pharmacies, orders, ddi_rules, ailment_kb
+def status_badge(status: str) -> str:
+    s = (status or "").upper()
+    if s in ("DELIVERED", "APPROVED", "VERIFIED", "PAID", "COMPLETED"):
+        cls = "badge-emerald"
+    elif s in ("READY_FOR_PICKUP", "OUT_FOR_DELIVERY", "IN_TRANSIT", "PICKED_UP"):
+        cls = "badge-cyan"
+    elif s in ("PLACED", "PENDING", "ACCEPTED", "PREPARING", "PACKED", "PENDING_VERIFICATION"):
+        cls = "badge-amber"
+    elif s in ("CANCELLED", "REJECTED", "SUSPENDED", "FAILED"):
+        cls = "badge-rose"
+    else:
+        cls = "badge-slate"
+    return f'<span class="badge {cls}">{html.escape(s or "UNKNOWN")}</span>'
 
 
-medicines_data, pharmacies_data, orders_data, ddi_rules_data, ailment_kb_data = load_clinical_data()
+def render_notice_banners():
+    if st.session_state.get("auth_notice"):
+        c1, c2 = st.columns([10, 1])
+        c1.warning(f"Authentication Notice: {st.session_state['auth_notice']}")
+        if c2.button("Dismiss", key="dismiss_auth_notice"):
+            st.session_state["auth_notice"] = None
+            st.rerun()
+    if st.session_state.get("live_notice"):
+        c1, c2 = st.columns([10, 1])
+        c1.success(st.session_state["live_notice"])
+        if c2.button("Dismiss", key="dismiss_live_notice"):
+            st.session_state["live_notice"] = None
+            st.rerun()
 
 
-# 1b. Google OAuth 2.0 Configuration & Callback Handler (Streamlit Secrets -> .env)
-def _get_oauth_setting(key: str, default: str = "") -> str:
-    try:
-        if key in st.secrets:
-            val = str(st.secrets[key]).strip()
-            if val:
-                return val
-        if "auth" in st.secrets:
-            auth_sec = st.secrets["auth"]
-            if key == "STREAMLIT_GOOGLE_REDIRECT_URI" and "redirect_uri" in auth_sec:
-                return str(auth_sec["redirect_uri"]).strip()
-            if "google" in auth_sec:
-                g_sec = auth_sec["google"]
-                nested_map = {
-                    "GOOGLE_CLIENT_ID": "client_id",
-                    "GOOGLE_CLIENT_SECRET": "client_secret",
-                }
-                nested_key = nested_map.get(key)
-                if nested_key and nested_key in g_sec:
-                    return str(g_sec[nested_key]).strip()
-    except Exception:
-        pass
-    env_val = os.getenv(key, "").strip()
-    if env_val:
-        return env_val
-    return default
+@st.fragment(run_every=8)
+def realtime_event_poller():
+    """Polls /api/events/poll so order updates synchronize across portals."""
+    if not st.session_state.get("auth_token"):
+        return
+    since = int(st.session_state.get("last_event_id") or 0)
+    code, payload = api_call("get", "/api/events/poll", params={"since": since})
+    if code == 200:
+        events = payload.get("events") or []
+        latest_id = int(payload.get("latest_id") or since)
+        if since == 0:
+            st.session_state["last_event_id"] = latest_id
+            return
+        if events and latest_id > since:
+            st.session_state["last_event_id"] = latest_id
+            ev = events[-1]
+            et = ev.get("event_type", "update")
+            oid = f" (#{ev['order_id']})" if ev.get("order_id") else ""
+            st.session_state["live_notice"] = f"Live Sync: {et}{oid}"
+            st.rerun()
 
 
-def _detect_streamlit_redirect_uri() -> str:
-    explicit = _get_oauth_setting("STREAMLIT_GOOGLE_REDIRECT_URI")
-    if explicit:
-        if not explicit.endswith("/") and "?" not in explicit:
-            explicit += "/"
-        return explicit
-    try:
-        host = st.context.headers.get("Host", "").strip().lower()
-        if "medi-app.streamlit.app" in host:
-            return "https://medi-app.streamlit.app/"
-        if host and ("localhost" in host or "127.0.0.1" in host):
-            return f"http://{host}/"
-    except Exception:
-        pass
-    return "https://medi-app.streamlit.app/"
+# ---------------------------------------------------------------------------
+# 3. Landing Page (Mirror of PortalLandingView.tsx)
+# ---------------------------------------------------------------------------
+def render_landing_page():
+    user = st.session_state.get("user")
+    h1, h2 = st.columns([6, 4])
+    with h1:
+        st.markdown(
+            '<div style="display:flex;align-items:center;gap:10px;padding-top:6px;">'
+            '<span style="color:#22d3ee;font-weight:900;font-size:1.35rem;">Medi<span style="color:#ffffff;">App</span></span>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    with h2:
+        r1, r2 = st.columns([3, 2])
+        r1.markdown(
+            '<div style="text-align:right;font-size:12px;color:#94a3b8;padding-top:10px;">Hyperlocal medicine delivery · India</div>',
+            unsafe_allow_html=True,
+        )
+        with r2:
+            if user and user.get("email"):
+                if st.button(f"Sign Out ({user.get('full_name') or user.get('email')})", key="landing_signout", use_container_width=True):
+                    sign_out()
+            else:
+                if st.button("Continue with Google", key="landing_google", type="primary", use_container_width=True):
+                    start_customer_google_login()
 
+    st.markdown(
+        """
+        <div style="text-align:center; padding: 2.2rem 1rem 1.8rem 1rem;">
+            <div style="display:inline-block;padding:6px 16px;border-radius:9999px;background:#0f172a;border:1px solid #1e293b;font-size:12px;color:#cbd5e1;margin-bottom:1.25rem;">
+                <span style="color:#22d3ee;font-weight:700;">Clinical</span> · Prescription first · Safety-checked · Delivered fast
+            </div>
+            <h1 style="font-size:3rem;font-weight:900;line-height:1.12;color:#ffffff;margin-bottom:0.85rem;">
+                Medicines delivered from <br><span style="color:#22d3ee;">pharmacies near you</span>
+            </h1>
+            <p style="font-size:1rem;color:#94a3b8;max-width:680px;margin:0 auto 2rem auto;">
+                One platform for customers, pharmacies, admins and delivery partners — with AI prescription reading and drug-interaction safety built in.
+            </p>
+            <div style="font-size:11px;font-weight:700;letter-spacing:0.2em;text-transform:uppercase;color:#94a3b8;margin-bottom:0.5rem;">
+                CHOOSE YOUR PORTAL
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-GOOGLE_CLIENT_ID = _get_oauth_setting("GOOGLE_CLIENT_ID")
-GOOGLE_CLIENT_SECRET = _get_oauth_setting("GOOGLE_CLIENT_SECRET")
-# Normalize font ambiguity in Google Client Secret (capital I vs lowercase l)
-if GOOGLE_CLIENT_SECRET and "Joxltnbws" in GOOGLE_CLIENT_SECRET:
-    GOOGLE_CLIENT_SECRET = GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
-GOOGLE_REDIRECT_URI = _detect_streamlit_redirect_uri()
-GOOGLE_OAUTH_CONFIGURED = bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)
-
-if "google_user" not in st.session_state:
-    st.session_state["google_user"] = None
-if "oauth_error" not in st.session_state:
-    st.session_state["oauth_error"] = None
-if "target_role" not in st.session_state:
-    st.session_state["target_role"] = "landing"
-
-# Handle OAuth redirects and direct portal navigation on top-level Streamlit URL
-def _extract_requested_portal() -> str:
-    candidates = ["portal", "role", "view", "p"]
-    # 1. Check st.query_params with case-insensitive normalization and list unwrapping
-    try:
-        raw_dict = st.query_params.to_dict()
-        qp_norm = {str(k).lower().lstrip("?"): v for k, v in raw_dict.items()}
-        for c in candidates:
-            if c in qp_norm and qp_norm[c]:
-                val = qp_norm[c]
-                if isinstance(val, (list, tuple)):
-                    val = val[0] if val else ""
-                clean = str(val).strip("[]'\" ").lower()
-                if clean in ["customer", "pharmacy", "admin", "delivery", "landing"]:
-                    return clean
-    except Exception:
-        pass
-
-    try:
-        for c in candidates:
-            val = st.query_params.get(c, "")
-            if isinstance(val, (list, tuple)):
-                val = val[0] if val else ""
-            clean = str(val).strip("[]'\" ").lower()
-            if clean in ["customer", "pharmacy", "admin", "delivery", "landing"]:
-                return clean
-    except Exception:
-        pass
-
-    if "target_role" in st.session_state and st.session_state["target_role"] in [
-        "customer", "pharmacy", "admin", "delivery", "landing"
-    ]:
-        return st.session_state["target_role"]
-
-    return "landing"
-
-
-_requested_portal = _extract_requested_portal()
-st.session_state["target_role"] = _requested_portal
-target_role = _requested_portal
-
-_qp = st.query_params
-if "logout" in _qp:
-    st.session_state["google_user"] = None
-    st.session_state["oauth_error"] = None
-    st.session_state["target_role"] = "landing"
-    st.query_params.clear()
-    st.rerun()
-elif "error" in _qp:
-    st.session_state["oauth_error"] = str(_qp.get("error"))
-    st.query_params.clear()
-    st.rerun()
-elif "code" in _qp and GOOGLE_OAUTH_CONFIGURED:
-    _auth_code = str(_qp.get("code"))
-    _state_param = str(_qp.get("state", ""))
-    _matched_role = "customer"
-    if "role_pharmacy" in _state_param:
-        _matched_role = "pharmacy"
-    elif "role_admin" in _state_param:
-        _matched_role = "admin"
-    elif "role_delivery" in _state_param:
-        _matched_role = "delivery"
-
-    try:
-        _token_url = "https://oauth2.googleapis.com/token"
-        _token_payload = {
-            "code": _auth_code,
-            "client_id": GOOGLE_CLIENT_ID,
-            "client_secret": GOOGLE_CLIENT_SECRET,
-            "redirect_uri": GOOGLE_REDIRECT_URI,
-            "grant_type": "authorization_code",
-        }
-        _token_res = requests.post(_token_url, data=_token_payload, timeout=10.0)
-        # Resilient font ambiguity retry: if invalid_client, swap lowercase l / uppercase I
-        if _token_res.status_code != 200 and "invalid_client" in _token_res.text:
-            alt_secret = (
-                GOOGLE_CLIENT_SECRET.replace("Joxltnbws", "JoxItnbws")
-                if "Joxltnbws" in GOOGLE_CLIENT_SECRET
-                else GOOGLE_CLIENT_SECRET.replace("JoxItnbws", "Joxltnbws")
+    c1, c2, c3, c4 = st.columns(4)
+    portals = [
+        (
+            c1,
+            "customer",
+            "#22d3ee",
+            "ORDER MEDICINES",
+            "Customer",
+            "Upload a prescription, get OCR + drug interaction safety checks, and doorstep delivery.",
+        ),
+        (
+            c2,
+            "pharmacy",
+            "#818cf8",
+            "FULFIL ORDERS",
+            "Pharmacy Partner",
+            "Manage daily stock from the A-Z medicine database and accept nearby orders in real-time.",
+        ),
+        (
+            c3,
+            "admin",
+            "#fb7185",
+            "OPERATE PLATFORM",
+            "Admin",
+            "Restricted console: manage pharmacies, monitor & cancel orders, and view analytics.",
+        ),
+        (
+            c4,
+            "delivery",
+            "#fbbf24",
+            "EARN ON THE GO",
+            "Delivery Partner",
+            "See pending deliveries nearby, track expected payouts, and manage your earnings.",
+        ),
+    ]
+    for col, key, accent, overline, title, desc in portals:
+        with col:
+            st.markdown(
+                f"""
+                <div class="medi-card" style="min-height:210px;border-top:2px solid {accent};">
+                    <div style="font-size:10px;font-weight:800;letter-spacing:0.08em;color:{accent};margin-bottom:6px;">{overline}</div>
+                    <div style="font-size:1.25rem;font-weight:800;color:#ffffff;margin-bottom:8px;">{title}</div>
+                    <div style="font-size:12px;color:#94a3b8;line-height:1.5;">{desc}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
-            if alt_secret != GOOGLE_CLIENT_SECRET:
-                _token_payload["client_secret"] = alt_secret
-                _token_res = requests.post(_token_url, data=_token_payload, timeout=10.0)
+            if st.button(f"Enter {title} Portal ->", key=f"enter_{key}", use_container_width=True):
+                st.session_state["portal"] = key
+                st.rerun()
 
-        if _token_res.status_code != 200:
-            raise ValueError(f"Token exchange failed: {_token_res.text.strip()}")
-        _access_token = _token_res.json().get("access_token")
-        _userinfo_res = requests.get(
-            "https://www.googleapis.com/oauth2/v3/userinfo",
-            headers={"Authorization": f"Bearer {_access_token}"},
-            timeout=10.0,
+    st.markdown(
+        '<div style="text-align:center;font-size:12px;color:#475569;padding-top:2.5rem;">'
+        'MediApp Clinical Healthcare Network · Real-Time Decentralized Pharmacy System'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Cart Drawer / Modal (Mirror of CartDrawer.tsx)
+# ---------------------------------------------------------------------------
+def render_cart_panel():
+    user = st.session_state.get("user")
+    st.markdown('<div class="medi-card" style="border-color:#0284c7;">', unsafe_allow_html=True)
+    hc1, hc2 = st.columns([8, 2])
+    hc1.markdown("### Prescription Cart")
+    if hc2.button("Close Cart", key="close_cart_btn", use_container_width=True):
+        st.session_state["cart_open"] = False
+        st.rerun()
+
+    if not user:
+        st.info("Sign in with Google to view your persistent cart and place orders.")
+        if st.button("Continue with Google", key="cart_google_signin", type="primary"):
+            start_customer_google_login()
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    code, cart_res = api_call("get", "/api/cart")
+    cart = cart_res.get("cart", {}) if code == 200 else {}
+    items = cart.get("items") or []
+    if not items:
+        st.caption("Your prescription cart is currently empty.")
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    st.caption(f"Dispensary: **{cart.get('pharmacy_name') or 'Apollo Clinical Hub'}**")
+    for item in items:
+        ic1, ic2, ic3, ic4 = st.columns([5, 2, 2, 1])
+        ic1.markdown(
+            f"**{item.get('name')}**  \n"
+            f"<span style='font-size:11px;color:#94a3b8;'>{item.get('generic_name', '')} · ₹{float(item.get('unit_price', 0)):.2f}</span>",
+            unsafe_allow_html=True,
         )
-        if _userinfo_res.status_code != 200:
-            raise ValueError("Failed to fetch Google user profile.")
-        _profile = _userinfo_res.json()
-        st.session_state["google_user"] = {
-            "name": _profile.get("name") or _profile.get("email", "Google User").split("@")[0],
-            "email": _profile.get("email", ""),
-            "picture": _profile.get("picture", ""),
-            "role": _matched_role,
-            "provider": "google",
-        }
-        st.session_state["target_role"] = _matched_role
-        st.session_state["oauth_error"] = None
-    except Exception as _oauth_exc:
-        st.session_state["oauth_error"] = str(_oauth_exc)
+        qty = int(item.get("quantity", 1))
+        if ic2.button("−", key=f"cart_dec_{item['id']}"):
+            if qty > 1:
+                api_call("put", f"/api/cart/items/{item['id']}", json_data={"quantity": qty - 1})
+            else:
+                api_call("delete", f"/api/cart/items/{item['id']}")
+            st.rerun()
+        ic2.markdown(f"<span style='font-weight:700;'>Qty: {qty}</span>", unsafe_allow_html=True)
+        if ic3.button("+", key=f"cart_inc_{item['id']}"):
+            api_call("put", f"/api/cart/items/{item['id']}", json_data={"quantity": qty + 1})
+            st.rerun()
+        if ic4.button("Remove", key=f"cart_del_{item['id']}"):
+            api_call("delete", f"/api/cart/items/{item['id']}")
+            st.rerun()
 
-    st.query_params.clear()
-    st.query_params["portal"] = _matched_role
-    st.rerun()
+    # DDI check
+    med_ids = [int(it["medicine_id"]) for it in items if it.get("medicine_id")]
+    if len(med_ids) >= 2:
+        d_code, d_res = api_call("post", "/api/medicines/check-ddi", json_data={"medicine_ids": med_ids})
+        if d_code == 200 and d_res.get("interactions"):
+            for warn in d_res["interactions"]:
+                st.warning(f"DDI Alert ({warn.get('severity', 'Moderate')}): {warn.get('description')}")
 
+    subtotal = float(cart.get("subtotal") or sum(float(i.get("unit_price", 0)) * int(i.get("quantity", 1)) for i in items))
+    delivery_fee = 0.0 if subtotal >= 499 else 40.0
+    platform_fee = round(subtotal * 0.05, 2)
+    total = round(subtotal + delivery_fee + platform_fee, 2)
+    st.markdown(
+        f"**Subtotal:** ₹{subtotal:.2f} · **Delivery:** {'FREE' if delivery_fee == 0 else f'₹{delivery_fee:.2f}'} · "
+        f"**Platform Fee (5%):** ₹{platform_fee:.2f} · **Total:** **₹{total:.2f}**"
+    )
 
-def get_role_google_url(role="customer"):
-    if not GOOGLE_OAUTH_CONFIGURED:
-        return ""
-    _oauth_params = {
-        "client_id": GOOGLE_CLIENT_ID,
-        "redirect_uri": GOOGLE_REDIRECT_URI,
-        "response_type": "code",
-        "scope": "openid email profile",
-        "access_type": "online",
-        "prompt": "select_account",
-        "state": f"role_{role}_" + secrets.token_urlsafe(12),
+    # Addresses
+    acode, ares = api_call("get", "/api/auth/addresses")
+    addresses = ares.get("addresses", []) if acode == 200 else []
+    addr_options = {
+        int(a["id"]): f"{a.get('address_line1', '')}, {a.get('city', '')} - {a.get('pincode', '')}"
+        for a in addresses
     }
-    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(_oauth_params)
-
-
-role_google_urls = {
-    "customer": get_role_google_url("customer"),
-    "pharmacy": get_role_google_url("pharmacy"),
-    "admin": get_role_google_url("admin"),
-    "delivery": get_role_google_url("delivery"),
-}
-
-# 2. Hide Streamlit Chrome, Margins & Trigger Button; Force Viewport-Matched Full-Bleed Iframe
-st.markdown("""
-<style>
-#MainMenu, footer, header, [data-testid="stHeader"], [data-testid="stToolbar"],
-[data-testid="stSidebar"], [data-testid="collapsedControl"], [data-testid="stStatusWidget"] {
-    visibility: hidden !important;
-    display: none !important;
-    height: 0 !important;
-}
-html, body, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
-    background-color: #070b14 !important;
-    overflow: hidden !important;
-}
-[data-testid="stAppViewBlockContainer"], [data-testid="stMainBlockContainer"], .main, .block-container {
-    padding: 0 !important;
-    margin: 0 !important;
-    max-width: 100vw !important;
-    width: 100% !important;
-}
-[data-testid="stVerticalBlock"] {
-    gap: 0 !important;
-}
-.st-key-btn_st_logout {
-    position: fixed !important;
-    top: -9999px !important;
-    left: -9999px !important;
-    width: 1px !important;
-    height: 1px !important;
-    opacity: 0 !important;
-    overflow: hidden !important;
-}
-iframe[title="streamlit_app"], .stHtml iframe, [data-testid="stHtml"] iframe, iframe {
-    width: 100% !important;
-    height: 100vh !important;
-    min-height: 100vh !important;
-    border: none !important;
-    display: block !important;
-}
-</style>
-""", unsafe_allow_html=True)
-
-# Native Streamlit Sign Out Trigger (clicked programmatically via window.parent.document from iframe)
-if st.button("MEDIAPP_SIGNOUT_TRIGGER", key="btn_st_logout"):
-    st.session_state["google_user"] = None
-    st.session_state["oauth_error"] = None
-    st.session_state["target_role"] = "landing"
-    st.query_params.clear()
-    st.rerun()
-
-google_user = st.session_state.get("google_user")
-oauth_error = st.session_state.get("oauth_error")
-target_role = st.session_state.get("target_role", "landing")
-if oauth_error:
-    st.session_state["oauth_error"] = None
-
-
-# 3. Inject SQLite Database & Google OAuth State into Native Multi-Portal HTML
-template_html = r"""<!DOCTYPE html>
-<html lang="en" class="dark">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MediApp Clinical Network</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230284c7'><circle cx='12' cy='12' r='10'/></svg>">
-  <!-- Tailwind CSS CDN -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            primary: '#0284c7',
-            'primary-hover': '#0369a1',
-            'clinical-navy': '#070b14',
-            'clinical-surface': '#0b1220',
-            'clinical-emerald': '#059669',
-            'clinical-amber': '#d97706',
-            'clinical-cyan': '#0891b2',
-            'clinical-red': '#dc2626'
-          },
-          fontFamily: {
-            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
-            heading: ['Outfit', 'sans-serif']
-          }
-        }
-      }
-    }
-  </script>
-  <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
-  <!-- Client-side OCR Engine -->
-  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <!-- Google Fonts -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@600;700;800;900&display=swap" rel="stylesheet">
-  <style>
-    body {
-      font-family: 'Inter', -apple-system, sans-serif;
-      -webkit-font-smoothing: antialiased;
-      background-color: #070b14;
-      color: #f1f5f9;
-      margin: 0;
-      padding: 0;
-      overflow-x: hidden;
-    }
-    h1, h2, h3, h4, h5 {
-      font-family: 'Outfit', sans-serif;
-    }
-    ::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
-    }
-    ::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-      background: #334155;
-      border-radius: 9999px;
-    }
-    .portal-view {
-      display: none !important;
-    }
-    .portal-view.active {
-      display: block !important;
-    }
-    #view-landing.portal-view.active {
-      display: flex !important;
-    }
-    @keyframes laserScan {
-      0% { top: 0%; }
-      50% { top: 95%; }
-      100% { top: 0%; }
-    }
-    .animate-laser {
-      animation: laserScan 2.5s ease-in-out infinite;
-    }
-  </style>
-</head>
-<body class="selection:bg-cyan-500 selection:text-black min-h-screen relative flex flex-col justify-between">
-
-  <!-- ========================================== -->
-  <!-- VIEW 1: PORTAL LANDING VIEW                -->
-  <!-- ========================================== -->
-  <div id="view-landing" class="portal-view __LANDING_ACTIVE__ relative min-h-screen flex-col justify-between">
-    <!-- Ambient background glow orbs -->
-    <div class="absolute top-1/4 -left-32 w-96 h-96 bg-purple-700/20 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="absolute top-1/4 -right-32 w-96 h-96 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="absolute bottom-10 left-1/3 w-96 h-96 bg-cyan-600/10 rounded-full blur-3xl pointer-events-none"></div>
-
-    <!-- Top Header -->
-    <header class="relative z-10 w-full max-w-7xl mx-auto px-6 sm:px-8 pt-8 pb-4 flex items-center justify-between">
-      <div class="flex items-center gap-2.5">
-        <div class="p-1.5 rounded-lg text-cyan-400">
-          <i data-lucide="link-2" class="h-6 w-6 stroke-[2.5]"></i>
-        </div>
-        <span class="text-xl font-bold tracking-tight text-white flex items-center gap-1.5 font-heading">
-          Medi <span class="text-cyan-400">App</span>
-        </span>
-      </div>
-      <div class="flex items-center gap-4">
-        <div class="text-xs text-slate-400 font-medium tracking-wide hidden sm:block">
-          Hyperlocal medicine delivery · India
-        </div>
-        <div id="landing-auth-container"></div>
-      </div>
-    </header>
-
-    <!-- Main Hero & Portal Grid Container -->
-    <main class="relative z-10 flex-1 w-full max-w-7xl mx-auto px-6 sm:px-8 py-8 flex flex-col items-center justify-center text-center">
-      <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-slate-900/80 border border-slate-800 text-xs text-slate-300 shadow-lg mb-8 backdrop-blur-md">
-        <i data-lucide="sparkles" class="h-3.5 w-3.5 text-cyan-400"></i>
-        <span>Prescription first · Safety-checked · Delivered fast</span>
-      </div>
-
-      <h1 class="text-4xl sm:text-5xl lg:text-6xl font-black text-white tracking-tight max-w-4xl leading-[1.15] mb-5 font-heading">
-        Medicines delivered from <br />
-        <span class="text-cyan-400">pharmacies near you</span>
-      </h1>
-
-      <p class="text-sm sm:text-base text-slate-400 max-w-2xl mx-auto mb-14 leading-relaxed font-normal">
-        One platform for customers, pharmacies, admins and delivery partners — with AI prescription reading and drug-interaction safety built in.
-      </p>
-
-      <div class="w-full text-center mb-6">
-        <span class="text-[11px] font-bold uppercase tracking-[0.2em] text-slate-400">
-          CHOOSE YOUR PORTAL
-        </span>
-      </div>
-
-      <!-- 4 Portals Grid -->
-      <div class="w-full max-w-6xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5 text-left">
-        <!-- 1. Customer -->
-        <div
-          id="portal-card-customer"
-          onclick="handlePortalCardClick('customer')"
-          class="group relative bg-[#0b1220]/90 hover:bg-[#0e172a] border border-slate-800/80 hover:border-cyan-500/50 rounded-2xl p-6 transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xl shadow-black/40 hover:shadow-cyan-500/10"
-        >
-          <div>
-            <div class="w-12 h-12 rounded-xl bg-cyan-950/60 border border-cyan-800/40 text-cyan-400 flex items-center justify-center mb-5 group-hover:scale-105 transition-transform">
-              <i data-lucide="link-2" class="h-6 w-6 stroke-[2.2]"></i>
-            </div>
-            <div class="text-[10px] font-bold uppercase tracking-wider text-cyan-400 mb-1">
-              ORDER MEDICINES
-            </div>
-            <h2 class="text-xl font-bold text-white mb-2 font-heading">
-              Customer
-            </h2>
-            <p class="text-xs text-slate-400 leading-relaxed mb-6">
-              Upload a prescription, get OCR + drug interaction safety checks, and doorstep delivery.
-            </p>
-          </div>
-          <div class="inline-flex items-center gap-2 text-xs font-bold text-cyan-400 group-hover:gap-2.5 transition-all">
-            <span class="portal-cta-label" data-role="customer">Enter Portal</span>
-            <i data-lucide="arrow-right" class="h-3.5 w-3.5"></i>
-          </div>
-        </div>
-
-        <!-- 2. Pharmacy Partner -->
-        <div
-          id="portal-card-pharmacy"
-          onclick="handlePortalCardClick('pharmacy')"
-          class="group relative bg-[#0b1220]/90 hover:bg-[#0e172a] border border-slate-800/80 hover:border-indigo-500/50 rounded-2xl p-6 transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xl shadow-black/40 hover:shadow-indigo-500/10"
-        >
-          <div>
-            <div class="w-12 h-12 rounded-xl bg-indigo-950/60 border border-indigo-800/40 text-indigo-400 flex items-center justify-center mb-5 group-hover:scale-105 transition-transform">
-              <i data-lucide="box" class="h-6 w-6 stroke-[2.2]"></i>
-            </div>
-            <div class="text-[10px] font-bold uppercase tracking-wider text-indigo-400 mb-1">
-              FULFIL ORDERS
-            </div>
-            <h2 class="text-xl font-bold text-white mb-2 font-heading">
-              Pharmacy Partner
-            </h2>
-            <p class="text-xs text-slate-400 leading-relaxed mb-6">
-              Manage daily stock from the A-Z medicine database and accept nearby orders in real-time.
-            </p>
-          </div>
-          <div class="inline-flex items-center gap-2 text-xs font-bold text-indigo-400 group-hover:gap-2.5 transition-all">
-            <span class="portal-cta-label" data-role="pharmacy">Enter Portal</span>
-            <i data-lucide="arrow-right" class="h-3.5 w-3.5"></i>
-          </div>
-        </div>
-
-        <!-- 3. Admin -->
-        <div
-          id="portal-card-admin"
-          onclick="handlePortalCardClick('admin')"
-          class="group relative bg-[#0b1220]/90 hover:bg-[#0e172a] border border-slate-800/80 hover:border-rose-500/50 rounded-2xl p-6 transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xl shadow-black/40 hover:shadow-rose-500/10"
-        >
-          <div>
-            <div class="w-12 h-12 rounded-xl bg-rose-950/60 border border-rose-800/40 text-rose-400 flex items-center justify-center mb-5 group-hover:scale-105 transition-transform">
-              <i data-lucide="shield" class="h-6 w-6 stroke-[2.2]"></i>
-            </div>
-            <div class="text-[10px] font-bold uppercase tracking-wider text-rose-400 mb-1">
-              OPERATE PLATFORM
-            </div>
-            <h2 class="text-xl font-bold text-white mb-2 font-heading">
-              Admin
-            </h2>
-            <p class="text-xs text-slate-400 leading-relaxed mb-6">
-              Restricted console: manage pharmacies, monitor &amp; cancel orders, and view analytics.
-            </p>
-          </div>
-          <div class="inline-flex items-center gap-2 text-xs font-bold text-rose-400 group-hover:gap-2.5 transition-all">
-            <span class="portal-cta-label" data-role="admin">Enter Portal</span>
-            <i data-lucide="arrow-right" class="h-3.5 w-3.5"></i>
-          </div>
-        </div>
-
-        <!-- 4. Delivery Partner -->
-        <div
-          id="portal-card-delivery"
-          onclick="handlePortalCardClick('delivery')"
-          class="group relative bg-[#0b1220]/90 hover:bg-[#0e172a] border border-slate-800/80 hover:border-amber-500/50 rounded-2xl p-6 transition-all duration-200 cursor-pointer flex flex-col justify-between shadow-xl shadow-black/40 hover:shadow-amber-500/10"
-        >
-          <div>
-            <div class="w-12 h-12 rounded-xl bg-amber-950/60 border border-amber-800/40 text-amber-400 flex items-center justify-center mb-5 group-hover:scale-105 transition-transform">
-              <i data-lucide="bike" class="h-6 w-6 stroke-[2.2]"></i>
-            </div>
-            <div class="text-[10px] font-bold uppercase tracking-wider text-amber-400 mb-1">
-              EARN ON THE GO
-            </div>
-            <h2 class="text-xl font-bold text-white mb-2 font-heading">
-              Delivery Partner
-            </h2>
-            <p class="text-xs text-slate-400 leading-relaxed mb-6">
-              See pending deliveries nearby, track expected payouts, and manage your earnings.
-            </p>
-          </div>
-          <div class="inline-flex items-center gap-2 text-xs font-bold text-amber-400 group-hover:gap-2.5 transition-all">
-            <span class="portal-cta-label" data-role="delivery">Enter Portal</span>
-            <i data-lucide="arrow-right" class="h-3.5 w-3.5"></i>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <footer class="relative z-10 w-full py-6 text-center text-xs text-slate-600">
-      MediApp Clinical Healthcare Network · Real-Time Decentralized Pharmacy System
-    </footer>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- VIEW 2: CUSTOMER PORTAL VIEW               -->
-  <!-- ========================================== -->
-  <div id="view-customer" class="portal-view __CUSTOMER_ACTIVE__ min-h-screen">
-    <header class="sticky top-0 z-30 bg-[#070b14]/90 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-8 py-3.5 flex items-center justify-between">
-      <div class="flex items-center gap-4">
-        <button onclick="switchPortal('landing')" class="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer py-1 px-2 rounded-lg hover:bg-slate-800">
-          <i data-lucide="arrow-left" class="h-4 w-4"></i>
-          <span class="font-medium">All portals</span>
-        </button>
-        <div class="flex items-center gap-2">
-          <i data-lucide="link-2" class="h-5 w-5 text-cyan-400"></i>
-          <span class="font-bold text-white text-lg font-heading">Medi<span class="text-cyan-400">App</span></span>
-        </div>
-      </div>
-      <div class="flex items-center gap-3">
-        <button id="btn-customer-cart" onclick="toggleCart()" class="relative inline-flex items-center justify-center p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-200 hover:text-white cursor-pointer">
-          <i data-lucide="shopping-cart" class="h-4 w-4"></i>
-          <span id="cart-badge-count" class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-cyan-500 text-slate-950 font-black text-[10px] flex items-center justify-center hidden">0</span>
-        </button>
-        <div id="customer-header-auth"></div>
-      </div>
-    </header>
-
-    <main class="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-6">
-      <!-- Title & Subtitle matching localhost -->
-      <div class="text-center space-y-2 mb-2">
-        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-950/40 border border-cyan-800/40 text-cyan-300 text-xs font-semibold">
-          <i data-lucide="sparkles" class="h-3.5 w-3.5"></i>
-          <span>Hyperlocal Pharmacy Delivery Network</span>
-        </div>
-        <h1 class="text-3xl sm:text-4xl font-black text-white font-heading tracking-tight">
-          Licensed Medicines &amp; Active Formulations
-        </h1>
-        <p class="text-xs sm:text-sm text-slate-400 max-w-xl mx-auto">
-          Get authentic, lower-cost generic medicines from verified nearby pharmacies.
-        </p>
-      </div>
-
-      <!-- Central Workspace Card with 3 Tabs -->
-      <div class="w-full bg-[#0a101d] border border-slate-800/80 rounded-2xl p-4 sm:p-7 shadow-2xl shadow-black/60">
-        <!-- Top 3 Segmented Tabs matching localhost -->
-        <div class="flex items-center justify-center gap-2 sm:gap-6 border-b border-slate-800 pb-4 mb-6 select-none">
-          <button
-            type="button"
-            id="cust-tab-btn-search"
-            onclick="switchCustomerTab('search')"
-            class="customer-tab-btn relative pb-2 px-3 sm:px-4 text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer select-none text-cyan-400 border-b-2 border-cyan-400"
-          >
-            <i data-lucide="search" class="h-4 w-4"></i>
-            <span>A-Z Brand Search</span>
-          </button>
-
-          <button
-            type="button"
-            id="cust-tab-btn-scanner"
-            onclick="switchCustomerTab('scanner')"
-            class="customer-tab-btn relative pb-2 px-3 sm:px-4 text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer select-none text-slate-400 hover:text-slate-200 border-b-2 border-transparent"
-          >
-            <i data-lucide="camera" class="h-4 w-4"></i>
-            <span>AI Prescription Scanner</span>
-          </button>
-
-          <button
-            type="button"
-            id="cust-tab-btn-ailment"
-            onclick="switchCustomerTab('ailment')"
-            class="customer-tab-btn relative pb-2 px-3 sm:px-4 text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer select-none text-slate-400 hover:text-slate-200 border-b-2 border-transparent"
-          >
-            <i data-lucide="sparkles" class="h-4 w-4"></i>
-            <span>AI Ailment Specialist</span>
-          </button>
-        </div>
-
-        <!-- ============================================== -->
-        <!-- TAB 1: A-Z Brand Search (Global Search Bar)    -->
-        <!-- ============================================== -->
-        <div id="cust-tab-search" class="customer-tab-panel space-y-6">
-          <!-- Omni-Search Bar -->
-          <div class="relative">
-            <i data-lucide="search" class="absolute left-4 top-1/2 -translate-y-1/2 h-5 w-5 text-slate-400"></i>
-            <input
-              id="med-search-input"
-              type="text"
-              oninput="handleSearch(this.value)"
-              placeholder="Search 1,250+ brands (e.g. Dolo, Augmentin, Pantocid) or active molecule..."
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="off"
-              spellcheck="false"
-              class="w-full bg-[#070d18] border border-slate-700/80 focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400 rounded-xl pl-12 pr-4 py-3.5 text-xs sm:text-sm text-slate-100 placeholder-slate-500 transition-all outline-none"
-            />
-          </div>
-
-          <!-- Quick Search Chips -->
-          <div class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span class="text-slate-500 text-[11px] font-semibold">Quick Search:</span>
-            <button onclick="setQuickSearch('Dolo 650mg')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Dolo 650mg</button>
-            <button onclick="setQuickSearch('Augmentin 625 Duo')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Augmentin 625 Duo</button>
-            <button onclick="setQuickSearch('Pantocid 40mg')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Pantocid 40mg</button>
-            <button onclick="setQuickSearch('Amlong 5mg')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Amlong 5mg</button>
-            <button onclick="setQuickSearch('Cetzine 10mg')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Cetzine 10mg</button>
-            <button onclick="setQuickSearch('Insulin')" class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-white hover:border-cyan-500/40 text-[11px] font-mono cursor-pointer">Cold-Chain Insulin</button>
-          </div>
-
-          <!-- Therapy Category Filter Pills -->
-          <div class="flex items-center gap-1.5 overflow-x-auto pb-1" id="category-pills"></div>
-
-          <!-- Informational Feature Cards (Shown when query is empty) -->
-          <div id="search-feature-cards" class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-            <div class="bg-[#0e1626]/80 border border-slate-800/80 rounded-xl p-4 sm:p-5 flex flex-col justify-between">
-              <div>
-                <div class="flex items-center gap-2 text-xs font-bold text-amber-400 uppercase tracking-wider mb-2">
-                  <i data-lucide="zap" class="h-4 w-4 text-amber-400"></i>
-                  <span>EXTENSIVE A-Z SUBSTITUTE DATABASE</span>
-                </div>
-                <p class="text-xs text-slate-400 leading-relaxed">
-                  Search any doctor's prescribed branded medicine to find cheaper alternates. Real savings average over 70% on Indian medicines!
-                </p>
-              </div>
-            </div>
-
-            <div class="bg-[#0e1626]/80 border border-slate-800/80 rounded-xl p-4 sm:p-5 flex flex-col justify-between">
-              <div>
-                <div class="flex items-center gap-2 text-xs font-bold text-orange-400 uppercase tracking-wider mb-2">
-                  <i data-lucide="shield-alert" class="h-4 w-4 text-orange-400"></i>
-                  <span>PROACTIVE SAFETY WARNINGS</span>
-                </div>
-                <p class="text-xs text-slate-400 leading-relaxed">
-                  Adding substitutes directly to your cart automatically performs real-time Drug-Drug Interaction (DDI) safety checks.
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <!-- Results Section -->
-          <div id="search-results-section" class="space-y-4 pt-2">
-            <div class="flex items-center justify-between text-xs text-slate-400">
-              <span id="medicines-count-label"></span>
-              <span class="font-mono text-[11px] text-emerald-400 flex items-center gap-1">
-                <i data-lucide="shield-check" class="h-3.5 w-3.5"></i> Verified Licensed Formulations
-              </span>
-            </div>
-
-            <!-- Medicine Cards Grid / List -->
-            <div id="medicines-grid" class="space-y-3"></div>
-
-            <!-- Load More Button -->
-            <div id="medicines-load-more-wrap" class="pt-2 text-center hidden">
-              <button onclick="loadMoreMedicines()" class="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 cursor-pointer">
-                <i data-lucide="chevrons-down" class="h-4 w-4 text-cyan-400"></i>
-                <span id="medicines-load-more-label">Load More Medicines</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- ============================================== -->
-        <!-- TAB 2: AI Prescription Scanner                 -->
-        <!-- ============================================== -->
-        <div id="cust-tab-scanner" class="customer-tab-panel space-y-6 text-center hidden">
-          <div>
-            <h3 class="text-lg sm:text-xl font-bold text-white mb-1">
-              Fuzzy OCR Matching Engine Active
-            </h3>
-            <p class="text-xs text-slate-400">
-              Correcting handwriting OCR typos and resolving matches directly over the A-Z database.
-            </p>
-          </div>
-
-          <!-- Scanner Display Box -->
-          <div class="relative max-w-md mx-auto rounded-2xl overflow-hidden border border-slate-700/80 bg-slate-950 shadow-2xl">
-            <div class="relative w-full h-72 sm:h-80 bg-slate-900 flex items-center justify-center overflow-hidden">
-              <img
-                id="scanner-image-preview"
-                src="https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?auto=format&fit=crop&q=80&w=800"
-                alt="Uploaded Prescription"
-                class="w-full h-full object-cover filter brightness-90 contrast-110"
-              />
-
-              <!-- Laser Scanning Beam -->
-              <div id="scanner-laser-beam" class="absolute left-0 right-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_15px_#22d3ee] animate-laser hidden"></div>
-
-              <!-- Overlay Controls -->
-              <div id="scanner-idle-overlay" class="absolute inset-0 bg-slate-950/70 flex flex-col items-center justify-center p-6 text-center">
-                <i data-lucide="camera" class="h-10 w-10 text-cyan-400 mb-3 stroke-[1.8]"></i>
-                <p class="text-xs text-slate-300 font-medium mb-4">
-                  Upload or select a prescription document to begin handwriting analysis
-                </p>
-                <div class="flex flex-wrap gap-2 justify-center">
-                  <button
-                    onclick="triggerSamplePrescriptionScan()"
-                    class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-bold transition-all shadow-lg shadow-cyan-500/20 cursor-pointer"
-                  >
-                    Scan Sample Prescription
-                  </button>
-                  <label class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-bold transition-all cursor-pointer">
-                    Upload Rx File
-                    <input type="file" accept="image/*,.pdf" onchange="handleCustomerRxUpload(this)" class="hidden" />
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Status Indicator -->
-          <div id="scanner-status-indicator" class="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-cyan-950/60 border border-cyan-800/40 text-xs font-semibold text-cyan-300 hidden">
-            <i data-lucide="loader" class="h-4 w-4 animate-spin text-cyan-400"></i>
-            <span>Reading handwriting with Gemini Vision OCR...</span>
-          </div>
-
-          <!-- OCR Results List -->
-          <div id="scanner-results-section" class="text-left space-y-3 pt-4 border-t border-slate-800 hidden">
-            <div class="flex items-center justify-between">
-              <span class="text-xs font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                <i data-lucide="shield-check" class="h-4 w-4"></i>
-                <span>OCR Extraction Complete · 3 Formulations Detected</span>
-              </span>
-              <button onclick="triggerSamplePrescriptionScan()" class="text-xs text-cyan-400 hover:underline cursor-pointer">
-                Rescan
-              </button>
-            </div>
-
-            <div id="scanner-matched-items" class="space-y-2"></div>
-
-            <button onclick="addAllDetectedRxToCart()" class="w-full py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-cyan-500/20 mt-3">
-              <i data-lucide="shopping-cart" class="h-4 w-4"></i>
-              <span>Add All Detected Formulations to Cart</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- ============================================== -->
-        <!-- TAB 3: AI Ailment Specialist                   -->
-        <!-- ============================================== -->
-        <div id="cust-tab-ailment" class="customer-tab-panel space-y-6 hidden">
-          <div class="text-center">
-            <h3 class="text-lg sm:text-xl font-bold text-white mb-1">
-              AI Ailment Specialist &amp; Symptom Triage
-            </h3>
-            <p class="text-xs text-slate-400">
-              Describe symptoms or select common condition protocols for safe, tailored OTC active formulations.
-            </p>
-          </div>
-
-          <!-- 10 Quick condition chips matching localhost -->
-          <div class="flex flex-wrap gap-2 justify-center">
-            <button onclick="setAilmentQueryAndAssess('Acid reflux & heartburn')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Acid reflux &amp; heartburn</button>
-            <button onclick="setAilmentQueryAndAssess('Mild acute fever & chills')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Mild acute fever &amp; chills</button>
-            <button onclick="setAilmentQueryAndAssess('Tension headache & eye strain')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Tension headache &amp; eye strain</button>
-            <button onclick="setAilmentQueryAndAssess('Seasonal allergies & hives')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Seasonal allergies &amp; hives</button>
-            <button onclick="setAilmentQueryAndAssess('Loose motions & diarrhea')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Loose motions &amp; diarrhea</button>
-            <button onclick="setAilmentQueryAndAssess('Sore throat & painful swallowing')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Sore throat &amp; painful swallowing</button>
-            <button onclick="setAilmentQueryAndAssess('Mouth ulcers & canker sores')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Mouth ulcers &amp; canker sores</button>
-            <button onclick="setAilmentQueryAndAssess('Muscle sprain & sports strain')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Muscle sprain &amp; sports strain</button>
-            <button onclick="setAilmentQueryAndAssess('Nausea & motion sickness')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Nausea &amp; motion sickness</button>
-            <button onclick="setAilmentQueryAndAssess('Gas & abdominal bloating')" class="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 hover:border-cyan-500/40 transition-colors cursor-pointer">Gas &amp; abdominal bloating</button>
-          </div>
-
-          <!-- Symptom Input -->
-          <div class="flex gap-2">
-            <input
-              id="ailment-symptom-input"
-              type="text"
-              onkeydown="if(event.key==='Enter')handleAilmentAssess();"
-              placeholder="Describe symptoms in plain words (e.g. crushing chest pain, headache, acidity)..."
-              class="flex-1 bg-[#070d18] border border-slate-700/80 focus:border-cyan-400 rounded-xl px-4 py-3 text-xs sm:text-sm text-slate-100 placeholder-slate-500 outline-none"
-            />
-            <button
-              id="btn-ailment-assess"
-              onclick="handleAilmentAssess()"
-              class="px-5 py-3 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs sm:text-sm transition-all cursor-pointer shrink-0"
-            >
-              Assess
-            </button>
-          </div>
-
-          <!-- 5-Pillar Triage Output -->
-          <div id="ailment-triage-output" class="space-y-4"></div>
-        </div>
-      </div>
-    </main>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- VIEW 3: PHARMACY PARTNER PORTAL VIEW       -->
-  <!-- ========================================== -->
-  <div id="view-pharmacy" class="portal-view __PHARMACY_ACTIVE__ min-h-screen">
-    <header class="sticky top-0 z-30 bg-[#070b14]/90 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-8 py-3.5 flex items-center justify-between">
-      <div class="flex items-center gap-4">
-        <button onclick="switchPortal('landing')" class="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer py-1 px-2 rounded-lg hover:bg-slate-800">
-          <i data-lucide="arrow-left" class="h-4 w-4"></i>
-          <span class="font-medium">All portals</span>
-        </button>
-        <div class="flex items-center gap-2">
-          <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-purple-950/80 text-purple-400 border border-purple-800/50">
-            PHARMACY PARTNER
-          </span>
-          <span id="pharmacy-active-branch" class="text-xs text-slate-400 font-medium hidden sm:inline">Apollo Pharmacy - Indiranagar · Bengaluru</span>
-        </div>
-      </div>
-      <div class="flex items-center gap-3">
-        <div class="flex items-center gap-1.5 text-emerald-400 font-semibold text-xs">
-          <span>Online</span>
-          <span class="w-2.5 h-2.5 rounded-sm bg-emerald-500 inline-block"></span>
-        </div>
-        <div id="pharmacy-header-auth"></div>
-      </div>
-    </header>
-
-    <main class="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-7">
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">TOTAL ORDERS</span>
-          <span id="pharm-kpi-orders" class="text-2xl sm:text-3xl font-extrabold text-white">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">STOCK FORMULATIONS</span>
-          <span id="pharm-stock-count" class="text-2xl sm:text-3xl font-extrabold text-white">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">ACTIVE QUEUE</span>
-          <span id="pharm-kpi-pending" class="text-2xl sm:text-3xl font-extrabold text-amber-400">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4 sm:p-5">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">FULFILLED VOLUME</span>
-          <span id="pharm-kpi-revenue" class="text-2xl sm:text-3xl font-extrabold text-emerald-400">₹0</span>
-        </div>
-      </div>
-
-      <!-- Live Order Stepper Card -->
-      <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 sm:p-6 space-y-5">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800/60">
-          <div>
-            <div class="flex items-center gap-2">
-              <span id="pharm-active-order-id" class="font-mono text-sm font-bold text-white">#ORD-LIVE</span>
-              <span id="pharm-order-status-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                3. Ready for pickup
-              </span>
-            </div>
-            <p id="pharm-active-order-meta" class="text-xs text-slate-400 mt-1">Cold-chain sealed package · Bengaluru</p>
-          </div>
-          <button onclick="advancePharmacyStep()" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs cursor-pointer shadow-md">
-            <i data-lucide="check" class="h-3.5 w-3.5"></i>
-            <span>Advance Order Step</span>
-          </button>
-        </div>
-
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
-          <div id="step-1" onclick="setPharmacyStep(1)" class="p-2.5 rounded-xl border border-purple-500/40 bg-purple-950/20 text-purple-300 cursor-pointer transition-all hover:border-purple-400">
-            <span class="font-bold block">1. Accepted</span>
-            <span class="text-[10px] text-slate-400">Rx Verified</span>
-          </div>
-          <div id="step-2" onclick="setPharmacyStep(2)" class="p-2.5 rounded-xl border border-purple-500/40 bg-purple-950/20 text-purple-300 cursor-pointer transition-all hover:border-purple-400">
-            <span class="font-bold block">2. Packing</span>
-            <span class="text-[10px] text-slate-400">Cold-Pack Seal</span>
-          </div>
-          <div id="step-3" onclick="setPharmacyStep(3)" class="p-2.5 rounded-xl border border-cyan-500 bg-cyan-950/30 text-cyan-300 font-bold ring-2 ring-cyan-500/20 cursor-pointer transition-all hover:border-cyan-400">
-            <span class="block">3. Ready for pickup</span>
-            <span class="text-[10px] text-cyan-400">Current</span>
-          </div>
-          <div id="step-4" onclick="setPharmacyStep(4)" class="p-2.5 rounded-xl border border-slate-800 bg-slate-900/40 text-slate-500 cursor-pointer transition-all hover:border-slate-700">
-            <span class="block">4. Picked up</span>
-            <span class="text-[10px] text-slate-600">Pending</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Daily Dispensary Inventory Table -->
-      <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div class="p-4 sm:p-5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h3 class="font-bold text-sm text-white">Daily Dispensary Inventory</h3>
-            <span class="text-xs text-slate-400 font-mono">Live SQLite Formulation Stock</span>
-          </div>
-          <input
-            id="pharm-inv-search"
-            type="text"
-            oninput="renderPharmacyInventory(this.value)"
-            placeholder="Filter stock (e.g. Dolo, Amlong, Insulin)..."
-            class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-purple-500"
-          />
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-900/60 text-slate-400 uppercase tracking-wider text-[10px] border-b border-slate-800">
-              <tr>
-                <th class="p-3.5">Medicine</th>
-                <th class="p-3.5">Category</th>
-                <th class="p-3.5">Unit Price</th>
-                <th class="p-3.5">Stock Units</th>
-                <th class="p-3.5 text-right">Status</th>
-              </tr>
-            </thead>
-            <tbody id="pharmacy-inventory-body" class="divide-y divide-slate-800/60 text-slate-200"></tbody>
-          </table>
-        </div>
-      </div>
-    </main>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- VIEW 4: ADMIN PORTAL VIEW                  -->
-  <!-- ========================================== -->
-  <div id="view-admin" class="portal-view __ADMIN_ACTIVE__ min-h-screen">
-    <header class="sticky top-0 z-30 bg-[#070b14]/90 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-8 py-3.5 flex items-center justify-between">
-      <div class="flex items-center gap-4">
-        <button onclick="switchPortal('landing')" class="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer py-1 px-2 rounded-lg hover:bg-slate-800">
-          <i data-lucide="arrow-left" class="h-4 w-4"></i>
-          <span class="font-medium">All portals</span>
-        </button>
-        <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-rose-950/80 text-rose-400 border border-rose-800/50">
-          ADMIN CONSOLE · HOSPITAL ADMINISTRATION
-        </span>
-      </div>
-      <div id="admin-header-auth"></div>
-    </header>
-
-    <main class="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">TRACKED ORDERS</span>
-          <span id="admin-kpi-orders" class="text-2xl sm:text-3xl font-extrabold text-white">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">ACTIVE PHARMACIES</span>
-          <span id="admin-kpi-pharmacies" class="text-2xl sm:text-3xl font-extrabold text-indigo-400">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">CATALOG SKUS</span>
-          <span id="admin-kpi-skus" class="text-2xl sm:text-3xl font-extrabold text-amber-400">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">COLD-CHAIN COMPLIANCE</span>
-          <span class="text-2xl sm:text-3xl font-extrabold text-emerald-400">99.4%</span>
-        </div>
-      </div>
-
-      <!-- Partner Pharmacies Table -->
-      <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div class="p-4 border-b border-slate-800 flex items-center justify-between">
-          <div>
-            <h3 class="font-bold text-sm text-white">Network Partner Dispensaries</h3>
-            <span class="text-xs text-slate-400 font-mono">Hospital Compliance Verified</span>
-          </div>
-          <button onclick="openAddPharmacyModal()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer shadow-md shadow-rose-600/20">
-            <i data-lucide="plus" class="h-3.5 w-3.5"></i>
-            <span>Add Pharmacy</span>
-          </button>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-900/60 text-slate-400 uppercase tracking-wider text-[10px] border-b border-slate-800">
-              <tr>
-                <th class="p-3">Pharmacy Name</th>
-                <th class="p-3">Drug License</th>
-                <th class="p-3">Location</th>
-                <th class="p-3">Rating</th>
-                <th class="p-3 text-right">Status &amp; Control</th>
-              </tr>
-            </thead>
-            <tbody id="admin-pharmacies-body" class="divide-y divide-slate-800/60 text-slate-300"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <!-- Recent Orders Monitor -->
-      <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl overflow-hidden">
-        <div class="p-4 border-b border-slate-800 flex items-center justify-between">
-          <h3 class="font-bold text-sm text-white">Platform Order Telemetry</h3>
-          <span class="text-xs text-slate-400 font-mono">Live SQLite Feed</span>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead class="bg-slate-900/60 text-slate-400 uppercase tracking-wider text-[10px] border-b border-slate-800">
-              <tr>
-                <th class="p-3">Order ID</th>
-                <th class="p-3">Dispensary</th>
-                <th class="p-3">Amount</th>
-                <th class="p-3">Status</th>
-                <th class="p-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody id="admin-orders-body" class="divide-y divide-slate-800/60 text-slate-300"></tbody>
-          </table>
-        </div>
-      </div>
-    </main>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- VIEW 5: DELIVERY PARTNER PORTAL VIEW       -->
-  <!-- ========================================== -->
-  <div id="view-delivery" class="portal-view __DELIVERY_ACTIVE__ min-h-screen">
-    <header class="sticky top-0 z-30 bg-[#070b14]/90 backdrop-blur-md border-b border-slate-800/80 px-4 sm:px-8 py-3.5 flex items-center justify-between">
-      <div class="flex items-center gap-4">
-        <button onclick="switchPortal('landing')" class="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors cursor-pointer py-1 px-2 rounded-lg hover:bg-slate-800">
-          <i data-lucide="arrow-left" class="h-4 w-4"></i>
-          <span class="font-medium">All portals</span>
-        </button>
-        <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase bg-amber-950/80 text-amber-400 border border-amber-800/50">
-          DELIVERY PARTNER · FLEET COURIER
-        </span>
-      </div>
-      <div class="flex items-center gap-3">
-        <span class="text-xs text-emerald-400 font-semibold flex items-center gap-1">
-          <span class="w-2 h-2 rounded-full bg-emerald-400"></span> Fleet Unit #CC-842
-        </span>
-        <div id="delivery-header-auth"></div>
-      </div>
-    </header>
-
-    <main class="max-w-5xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">DELIVERIES</span>
-          <span id="deliv-kpi-runs" class="text-2xl sm:text-3xl font-extrabold text-white">0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">TODAY'S PAYOUT</span>
-          <span id="deliv-kpi-today" class="text-2xl sm:text-3xl font-extrabold text-emerald-400">₹0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">TOTAL EARNINGS</span>
-          <span id="deliv-kpi-earnings" class="text-2xl sm:text-3xl font-extrabold text-amber-500">₹0</span>
-        </div>
-        <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-4">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">RATING</span>
-          <div class="flex items-center gap-1 text-2xl sm:text-3xl font-extrabold text-amber-400">
-            <span>4.8</span>
-            <svg class="h-5 w-5 fill-amber-400 text-amber-400 inline" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-          </div>
-        </div>
-      </div>
-
-      <!-- Weekly Earnings Activity Chart -->
-      <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-3">
-        <div class="flex items-center justify-between pb-2 border-b border-slate-800">
-          <div>
-            <h3 class="font-bold text-sm text-white">Weekly Payout Activity</h3>
-            <span class="text-xs text-slate-400 font-mono">₹75 per completed cold-chain handoff</span>
-          </div>
-          <span class="text-xs font-bold text-amber-400 inline-flex items-center gap-1">
-            <span>Driver Rating: 4.8 / 5.0</span>
-            <svg class="h-3.5 w-3.5 fill-amber-400 text-amber-400" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
-          </span>
-        </div>
-        <div id="delivery-weekly-bars" class="grid grid-cols-7 gap-2 pt-2 items-end h-28"></div>
-      </div>
-
-      <!-- Active Dispatch Queue -->
-      <div class="flex items-center justify-between">
-        <h3 class="font-bold text-sm text-white">Active Cold-Chain Dispatch Queue</h3>
-        <span class="text-xs text-slate-400 font-mono">Real-Time Patient Handoffs</span>
-      </div>
-      <div id="delivery-dispatch-list" class="space-y-4"></div>
-    </main>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- MODAL: CART SLIDE-OVER DRAWER              -->
-  <!-- ========================================== -->
-  <div id="cart-drawer-backdrop" onclick="toggleCart()" class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm transition-opacity hidden"></div>
-  <div id="cart-drawer" aria-hidden="true" class="fixed right-0 top-0 bottom-0 z-50 w-full max-w-md bg-[#0b1220] border-l border-slate-800/90 shadow-2xl p-6 flex flex-col justify-between transform translate-x-full hidden pointer-events-none transition-transform duration-300 ease-in-out">
-    <div class="flex-1 overflow-y-auto pr-1">
-      <div class="flex items-center justify-between pb-4 border-b border-slate-800">
-        <div class="flex items-center gap-2">
-          <i data-lucide="shopping-bag" class="h-5 w-5 text-cyan-400"></i>
-          <h3 class="font-bold text-base text-white font-heading">Your Medicine Cart</h3>
-        </div>
-        <button type="button" onclick="toggleCart()" aria-label="Close cart drawer" class="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer z-50">
-          <i data-lucide="x" class="h-5 w-5"></i>
-        </button>
-      </div>
-
-      <div id="cart-ddi-alerts" class="mt-3 space-y-2 hidden"></div>
-      <div id="cart-items-list" class="divide-y divide-slate-800/60 my-4"></div>
-    </div>
-
-    <div class="border-t border-slate-800 pt-3 space-y-3">
-      <!-- Delivery Address -->
-      <div class="space-y-1">
-        <label class="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">Delivery Address</label>
-        <input
-          id="cart-delivery-address"
-          type="text"
-          value="Flat 402, Green Glen Layout, Bellandur, Bengaluru 560103"
-          class="w-full text-xs rounded-xl border border-slate-800 bg-slate-900/80 p-2 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 font-sans"
-        />
-      </div>
-
-      <!-- Payment Mode -->
-      <div class="space-y-1">
-        <label class="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">Payment Mode</label>
-        <div class="grid grid-cols-3 gap-1.5 text-xs">
-          <button type="button" id="pay-mode-cod" onclick="selectPaymentMode('COD')" class="pay-mode-btn py-1.5 px-2 rounded-xl border border-cyan-500 bg-cyan-950/40 text-cyan-300 font-bold text-center cursor-pointer">COD</button>
-          <button type="button" id="pay-mode-upi" onclick="selectPaymentMode('UPI')" class="pay-mode-btn py-1.5 px-2 rounded-xl border border-slate-800 bg-slate-900/40 text-slate-400 font-semibold text-center hover:text-white cursor-pointer">UPI</button>
-          <button type="button" id="pay-mode-card" onclick="selectPaymentMode('CARD')" class="pay-mode-btn py-1.5 px-2 rounded-xl border border-slate-800 bg-slate-900/40 text-slate-400 font-semibold text-center hover:text-white cursor-pointer">Card</button>
-        </div>
-      </div>
-
-      <div class="space-y-1.5 text-xs text-slate-300 pt-1">
-        <div class="flex justify-between">
-          <span class="text-slate-400">Subtotal</span>
-          <span id="cart-subtotal" class="font-mono font-semibold">₹0.00</span>
-        </div>
-        <div class="flex justify-between">
-          <span class="text-slate-400">Cold-Chain Delivery (Free ≥ ₹299)</span>
-          <span id="cart-delivery-fee" class="font-mono text-emerald-400 font-semibold">FREE</span>
-        </div>
-        <div class="flex justify-between text-sm font-bold text-white pt-2 border-t border-slate-800">
-          <span>Total Payable</span>
-          <span id="cart-total" class="font-mono text-cyan-400">₹0.00</span>
-        </div>
-      </div>
-      <button onclick="placeOrder()" class="w-full py-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-cyan-500/20">
-        <i data-lucide="truck" class="h-4 w-4"></i>
-        <span>Place Doorstep Delivery Order</span>
-      </button>
-    </div>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- MODAL: ADD PHARMACY (ADMIN CONSOLE)        -->
-  <!-- ========================================== -->
-  <div id="modal-add-pharmacy" class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 hidden">
-    <div class="bg-[#0b1220] border border-rose-500/40 rounded-2xl max-w-md w-full p-6 space-y-4">
-      <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-        <div class="flex items-center gap-2">
-          <i data-lucide="store" class="h-5 w-5 text-rose-400"></i>
-          <h3 class="font-bold text-white font-heading text-base">Register Partner Dispensary</h3>
-        </div>
-        <button onclick="closeAddPharmacyModal()" class="text-slate-400 hover:text-white cursor-pointer"><i data-lucide="x" class="h-5 w-5"></i></button>
-      </div>
-      <div class="space-y-3 text-xs">
-        <div>
-          <label class="block text-[11px] font-bold text-slate-400 mb-1">Pharmacy / Store Name</label>
-          <input id="input-new-pharm-name" type="text" placeholder="e.g. MedPlus Pharmacy — Koramangala" class="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-rose-500" />
-        </div>
-        <div>
-          <label class="block text-[11px] font-bold text-slate-400 mb-1">Location / Address</label>
-          <input id="input-new-pharm-location" type="text" placeholder="e.g. 5th Block, Koramangala, Bengaluru" class="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-rose-500" />
-        </div>
-        <div>
-          <label class="block text-[11px] font-bold text-slate-400 mb-1">Drug License / GPS Coordinates</label>
-          <input id="input-new-pharm-license" type="text" placeholder="e.g. DL-KA-2024-8192 (12.935, 77.624)" class="w-full p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-rose-500" />
-        </div>
-        <div class="flex gap-2 pt-2">
-          <button onclick="closeAddPharmacyModal()" class="flex-1 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-semibold cursor-pointer">Cancel</button>
-          <button onclick="submitNewPharmacy()" class="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer">Register Pharmacy</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- MODAL: GENERIC PRICE MATCH                 -->
-  <!-- ========================================== -->
-  <div id="modal-generic" class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 hidden">
-    <div class="bg-[#0b1220] border border-emerald-500/40 rounded-2xl max-w-lg w-full p-6 space-y-4">
-      <div class="flex items-center justify-between pb-3 border-b border-slate-800">
-        <div class="flex items-center gap-2">
-          <i data-lucide="badge-percent" class="h-5 w-5 text-emerald-400"></i>
-          <h3 class="font-bold text-white font-heading text-base">Bioequivalent Generic Price Match</h3>
-        </div>
-        <button onclick="closeGenericModal()" class="text-slate-400 hover:text-white cursor-pointer"><i data-lucide="x" class="h-5 w-5"></i></button>
-      </div>
-      <div id="generic-modal-body" class="space-y-3 text-xs"></div>
-    </div>
-  </div>
-
-  <!-- ========================================== -->
-  <!-- MODAL: DELIVERY OTP VERIFICATION           -->
-  <!-- ========================================== -->
-  <div id="modal-otp" class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 hidden">
-    <div class="bg-[#0b1220] border border-cyan-500/40 rounded-2xl max-w-sm w-full p-6 space-y-4 text-center">
-      <div class="w-12 h-12 rounded-full bg-cyan-950/60 border border-cyan-500/30 text-cyan-400 flex items-center justify-center mx-auto">
-        <i data-lucide="key-round" class="h-6 w-6"></i>
-      </div>
-      <div>
-        <h3 class="font-bold text-white text-base font-heading">Verify Patient Delivery OTP</h3>
-        <p id="otp-modal-subtitle" class="text-xs text-slate-400 mt-1">Enter the 6-digit patient OTP to confirm cold-chain handoff.</p>
-      </div>
-      <input
-        id="input-delivery-otp"
-        type="text"
-        maxlength="6"
-        placeholder="000000"
-        class="w-full py-2.5 text-center font-mono text-xl tracking-[0.4em] rounded-xl bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-cyan-500"
-      />
-      <div class="flex gap-2">
-        <button onclick="closeOtpModal()" class="flex-1 py-2.5 rounded-xl bg-slate-800 text-slate-300 font-semibold text-xs cursor-pointer">Cancel</button>
-        <button onclick="confirmOtp()" class="flex-1 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer">Verify &amp; Finish</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Toast Notification Container -->
-  <div id="toast-container" class="fixed bottom-5 right-5 z-50 space-y-2 pointer-events-none"></div>
-
-  <!-- ========================================== -->
-  <!-- DATA & CLIENT LOGIC INJECTION              -->
-  <!-- ========================================== -->
-  <script>
-    const MEDICINES = __MEDICINES_JSON__;
-    let PHARMACIES = __PHARMACIES_JSON__;
-    let ORDERS = __ORDERS_JSON__;
-    const DDI_RULES = __DDI_RULES_JSON__;
-    const AILMENT_KB = __AILMENT_KB_JSON__;
-    let USER = __GOOGLE_USER_JSON__;
-    const ROLE_GOOGLE_URLS = __ROLE_GOOGLE_URLS__;
-    const INITIAL_PORTAL = "__INITIAL_PORTAL__";
-
-    let currentPortal = INITIAL_PORTAL || "landing";
-    let cart = [];
-    let rxUploaded = false;
-    let activeCategory = "All";
-    let searchQuery = "";
-    let visibleLimit = 24;
-    let activeOtpOrderId = null;
-    let currentStep = 3;
-    let _initialized = false;
-
-    function escHtml(str) {
-      if (str === null || str === undefined) return "";
-      return String(str)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }
-
-    // Build cheaper generic map keyed by clean active molecule
-    const CHEAPEST_BY_GENERIC = {};
-    MEDICINES.forEach(m => {
-      const g = (m.generic_name || "").split("|")[0].trim().toLowerCase();
-      if (!g) return;
-      const p = parseFloat(m.unit_price || m.mrp || 0);
-      if (!CHEAPEST_BY_GENERIC[g] || p < parseFloat(CHEAPEST_BY_GENERIC[g].unit_price || CHEAPEST_BY_GENERIC[g].mrp || 0)) {
-        CHEAPEST_BY_GENERIC[g] = m;
-      }
-    });
-
-    function findMedicineByTerms(terms) {
-      for (const term of terms) {
-        const q = term.toLowerCase();
-        const found = MEDICINES.find(m =>
-          (m.name && m.name.toLowerCase().includes(q)) ||
-          (m.generic_name && m.generic_name.toLowerCase().includes(q))
-        );
-        if (found) return found;
-      }
-      return MEDICINES[0] || null;
-    }
-
-    // 1. Portal Switching & Auth Controls
-    function switchPortal(portalName) {
-      if (portalName === "admin" && (!USER || USER.role !== "admin")) {
-        showToast("Access Denied: Hospital Administrator role required.", false);
-        portalName = "landing";
-      }
-      currentPortal = portalName;
-      try {
-        localStorage.setItem("mediapp_st_portal", portalName);
-      } catch (e) {}
-      document.querySelectorAll(".portal-view").forEach(el => el.classList.remove("active"));
-      const target = document.getElementById("view-" + portalName);
-      if (target) {
-        target.classList.add("active");
-        window.scrollTo(0, 0);
-      }
-      // Ensure cart drawer is completely closed and hidden when not in customer portal
-      if (portalName !== "customer") {
-        const drawer = document.getElementById("cart-drawer");
-        const backdrop = document.getElementById("cart-drawer-backdrop");
-        if (drawer) {
-          drawer.classList.add("translate-x-full", "hidden", "pointer-events-none");
-          drawer.setAttribute("aria-hidden", "true");
-        }
-        if (backdrop) backdrop.classList.add("hidden");
-      }
-      try {
-        if (window.top && window.top !== window) {
-          const url = new URL(window.top.location.href);
-          url.searchParams.set("portal", portalName);
-          window.top.history.replaceState({}, "", url.toString());
-        }
-      } catch (e) {}
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.set("portal", portalName);
-        window.history.replaceState({}, "", url.toString());
-      } catch (e) {}
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
-
-    function switchCustomerTab(tabName) {
-      document.querySelectorAll(".customer-tab-panel").forEach(el => el.classList.add("hidden"));
-      const target = document.getElementById("cust-tab-" + tabName);
-      if (target) target.classList.remove("hidden");
-
-      document.querySelectorAll(".customer-tab-btn").forEach(btn => {
-        btn.classList.remove("text-cyan-400", "border-cyan-400");
-        btn.classList.add("text-slate-400", "border-transparent");
-      });
-      const activeBtn = document.getElementById("cust-tab-btn-" + tabName);
-      if (activeBtn) {
-        activeBtn.classList.remove("text-slate-400", "border-transparent");
-        activeBtn.classList.add("text-cyan-400", "border-cyan-400");
-      }
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
-
-    function initiateGoogleAuth(role = "customer") {
-      const targetUrl = ROLE_GOOGLE_URLS[role] || ROLE_GOOGLE_URLS["customer"] || "";
-      if (!targetUrl) {
-        showToast("Google OAuth is not configured in Streamlit Secrets.", false);
-        return;
-      }
-      showToast("Opening Google Sign-In in a new tab...", true);
-      try {
-        const link = document.createElement("a");
-        link.href = targetUrl;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      } catch (err) {
-        window.open(targetUrl, "_blank", "noopener,noreferrer");
-      }
-    }
-
-    function signOutUser() {
-      try {
-        localStorage.removeItem("mediapp_st_user");
-        localStorage.removeItem("mediapp_st_cart");
-        localStorage.removeItem("mediapp_st_portal");
-      } catch (e) {}
-      try {
-        if (window.parent && window.parent.document) {
-          const btns = Array.from(window.parent.document.querySelectorAll("button"));
-          const logoutBtn = btns.find(b => b.innerText && b.innerText.includes("MEDIAPP_SIGNOUT_TRIGGER"));
-          if (logoutBtn) {
-            logoutBtn.click();
-            return;
-          }
-        }
-      } catch (e) {}
-      USER = null;
-      renderAuthElements();
-      switchPortal("landing");
-      showToast("Signed out of MediApp.", true);
-    }
-
-    function handlePortalCardClick(portalRole) {
-      if (portalRole === "admin" && (!USER || USER.role !== "admin")) {
-        showToast("Admin Authorization Required: Please sign in with an Administrator account.", false);
-        initiateGoogleAuth("admin");
-        return;
-      }
-      switchPortal(portalRole);
-    }
-
-    // 2. Auth Header Hydration
-    function renderAuthElements() {
-      const googleSvg = `<svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/></svg>`;
-
-      const slots = [
-        ["landing-auth-container", "customer"],
-        ["customer-header-auth", "customer"],
-        ["pharmacy-header-auth", "pharmacy"],
-        ["admin-header-auth", "admin"],
-        ["delivery-header-auth", "delivery"],
-      ];
-
-      if (USER && USER.email) {
-        const safeName = escHtml(USER.name || USER.email);
-        const initials = escHtml((USER.name || "GU").split(" ").map(n => n[0]).join("").slice(0, 2).toUpperCase());
-        const userHtml = `
-          <div class="flex items-center gap-2 pl-2">
-            <div class="text-right hidden sm:block leading-tight">
-              <span class="text-xs font-bold text-white block">${safeName}</span>
-              <button onclick="signOutUser()" class="text-[10px] text-rose-400 hover:underline cursor-pointer bg-transparent border-0 p-0">Sign Out</button>
-            </div>
-            <div class="w-8 h-8 rounded-full bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center shadow-md">
-              ${initials}
-            </div>
-          </div>
-        `;
-        slots.forEach(([id]) => {
-          const el = document.getElementById(id);
-          if (el) el.innerHTML = userHtml;
-        });
-        document.querySelectorAll(".portal-cta-label").forEach(el => {
-          el.innerText = "Enter Portal";
-        });
-      } else {
-        slots.forEach(([id, role]) => {
-          const el = document.getElementById(id);
-          if (!el) return;
-          const url = ROLE_GOOGLE_URLS[role] || ROLE_GOOGLE_URLS["customer"] || "#";
-          el.innerHTML = `
-            <a href="${escHtml(url)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700/80 hover:border-slate-600 text-slate-200 hover:text-white text-xs font-semibold transition-all shadow-sm cursor-pointer">
-              ${googleSvg}
-              <span>Continue with Google</span>
-            </a>
-          `;
-        });
-        document.querySelectorAll(".portal-cta-label").forEach(el => {
-          el.innerText = "Enter Portal";
-        });
-      }
-    }
-
-    // 3. Global Search & Smart Category Filtering (Never block search queries!)
-    const CATEGORY_GROUPS = [
-      { label: "All", keywords: [] },
-      { label: "Pain & Fever", keywords: ["analgesic", "antipyretic", "nsaid", "pain"] },
-      { label: "Antibiotic", keywords: ["antibiotic", "penicillin", "cephalosporin", "macrolide", "fluoroquinolone"] },
-      { label: "Cardiovascular", keywords: ["cardiovascular", "ccb", "beta blocker", "ace inhibitor", "statin", "antiplatelet", "vasodilator"] },
-      { label: "Antidiabetic", keywords: ["antidiabetic", "insulin", "sglt2", "dpp-4", "sulfonylurea"] },
-      { label: "Gastrointestinal", keywords: ["gastrointestinal", "antacid", "ppi", "antidiarrheal", "antiemetic", "antispasmodic", "laxative", "probiotic"] },
-      { label: "Allergy & Cold", keywords: ["antihistamine", "cold", "cough", "bronchodilator", "decongestant", "steroid"] },
-      { label: "Cold-Chain", keywords: ["__cold_chain__"] }
-    ];
-
-    function renderCategoryPills() {
-      const container = document.getElementById("category-pills");
-      if (!container) return;
-      container.innerHTML = CATEGORY_GROUPS.map(grp => `
-        <button
-          onclick="filterCategory('${grp.label}')"
-          class="cat-pill px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-            activeCategory === grp.label ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
-          }"
-        >
-          ${escHtml(grp.label)}
-        </button>
-      `).join("");
-    }
-
-    function filterCategory(cat) {
-      activeCategory = cat;
-      visibleLimit = 24;
-      renderCategoryPills();
-      renderMedicines();
-    }
-
-    function setQuickSearch(term) {
-      const input = document.getElementById("med-search-input");
-      if (input) {
-        input.value = term;
-        handleSearch(term);
-      }
-    }
-
-    // When typing in the global search bar, search across ALL 1,250+ medicines
-    function handleSearch(val) {
-      searchQuery = val.toLowerCase().trim();
-      visibleLimit = 24;
-      // Auto-reset category filter to "All" whenever a search query is active so no results are masked
-      if (searchQuery && activeCategory !== "All") {
-        activeCategory = "All";
-        renderCategoryPills();
-      }
-      renderMedicines();
-    }
-
-    function loadMoreMedicines() {
-      visibleLimit += 24;
-      renderMedicines();
-    }
-
-    function getFilteredMedicines() {
-      const grp = CATEGORY_GROUPS.find(g => g.label === activeCategory) || CATEGORY_GROUPS[0];
-      return MEDICINES.filter(m => {
-        let matchCat = true;
-        if (grp.keywords.length > 0) {
-          if (grp.keywords[0] === "__cold_chain__") {
-            matchCat = Boolean(m.requires_cold_chain || (m.category && m.category.toLowerCase().includes("insulin")));
-          } else {
-            const c = (m.category || "").toLowerCase();
-            matchCat = grp.keywords.some(kw => c.includes(kw));
-          }
-        }
-        const matchSearch = !searchQuery ||
-          (m.name && m.name.toLowerCase().includes(searchQuery)) ||
-          (m.generic_name && m.generic_name.toLowerCase().includes(searchQuery)) ||
-          (m.category && m.category.toLowerCase().includes(searchQuery));
-        return matchCat && matchSearch;
-      });
-    }
-
-    function renderMedicines() {
-      const grid = document.getElementById("medicines-grid");
-      const countLbl = document.getElementById("medicines-count-label");
-      const moreWrap = document.getElementById("medicines-load-more-wrap");
-      const moreLbl = document.getElementById("medicines-load-more-label");
-      const featureCards = document.getElementById("search-feature-cards");
-      if (!grid) return;
-
-      // Toggle informational feature cards when user is actively searching
-      if (featureCards) {
-        if (searchQuery.length >= 2) {
-          featureCards.classList.add("hidden");
-        } else {
-          featureCards.classList.remove("hidden");
-        }
-      }
-
-      const filtered = getFilteredMedicines();
-      const slice = filtered.slice(0, visibleLimit);
-
-      if (countLbl) {
-        if (searchQuery) {
-          countLbl.innerHTML = `Found <strong class="text-white">${filtered.length}</strong> formulation${filtered.length === 1 ? '' : 's'} matching "<span class="text-cyan-400 font-semibold">${escHtml(searchQuery)}</span>" in <span class="text-slate-300">${escHtml(activeCategory)}</span> (${MEDICINES.length} total SKUs)`;
-        } else {
-          countLbl.innerHTML = `Showing ${slice.length} of ${filtered.length} formulations in <span class="text-slate-300 font-medium">${escHtml(activeCategory)}</span> (${MEDICINES.length} total SKUs)`;
-        }
-      }
-
-      if (filtered.length === 0) {
-        // Check if query exists in ANY category across the full catalogue
-        const globalMatches = searchQuery
-          ? MEDICINES.filter(m =>
-              (m.name && m.name.toLowerCase().includes(searchQuery)) ||
-              (m.generic_name && m.generic_name.toLowerCase().includes(searchQuery)) ||
-              (m.category && m.category.toLowerCase().includes(searchQuery))
+    selected_addr_id = None
+    if addr_options:
+        selected_addr_id = st.selectbox(
+            "Delivery Address",
+            options=list(addr_options.keys()),
+            format_func=lambda k: addr_options[k],
+            key="checkout_addr_select",
+        )
+    else:
+        st.caption("Add a delivery address below to place your order.")
+
+    with st.expander("Add New Delivery Address", expanded=not bool(addr_options)):
+        with st.form("add_address_form"):
+            l1 = st.text_input("Address Line 1", placeholder="Flat 402, Green Glen Layout")
+            l2 = st.text_input("Landmark / Area", placeholder="Bellandur, Bengaluru")
+            c_city, c_pin = st.columns(2)
+            city = c_city.text_input("City", value="Bengaluru")
+            pin = c_pin.text_input("Pincode", value="560103")
+            if st.form_submit_button("Save Address"):
+                rc, rres = api_call(
+                    "post",
+                    "/api/auth/addresses",
+                    json_data={"address_line1": l1, "address_line2": l2, "city": city, "state": "Karnataka", "pincode": pin, "is_default": True},
+                )
+                if rc in (200, 201):
+                    st.success("Address saved.")
+                    st.rerun()
+                else:
+                    st.error(rres.get("error", "Failed to save address."))
+
+    notes = st.text_input("Delivery Instructions (optional)", placeholder="Leave at reception / Ring bell")
+    pay_method = st.selectbox("Payment Method", ["demo", "cod", "razorpay"], key="checkout_pay_method")
+    if st.button("Place Order", key="btn_place_order", type="primary", use_container_width=True):
+        if not selected_addr_id:
+            st.error("Please add and select a delivery address first.")
+        else:
+            oc, ores = api_call(
+                "post",
+                "/api/orders",
+                json_data={
+                    "delivery_address_id": selected_addr_id,
+                    "payment_method": pay_method,
+                    "delivery_notes": notes,
+                },
             )
-          : [];
+            if oc in (200, 201):
+                order_obj = ores.get("order") or {}
+                st.session_state["live_notice"] = f"Order #{order_obj.get('id', '')} placed successfully!"
+                st.session_state["cart_open"] = False
+                st.session_state["customer_tab"] = "My Orders"
+                st.rerun()
+            else:
+                st.error(ores.get("error", "Failed to place order."))
+    st.markdown("</div>", unsafe_allow_html=True)
 
-        if (globalMatches.length > 0 && activeCategory !== "All") {
-          grid.innerHTML = `
-            <div class="col-span-full py-8 text-center text-slate-400 text-xs bg-[#0e1626]/80 border border-slate-800 rounded-2xl p-6 space-y-4 shadow-xl">
-              <div class="text-sm font-semibold text-white">
-                No formulations matching "<strong class="text-cyan-400">${escHtml(searchQuery)}</strong>" found in the <span class="text-amber-400 font-bold">${escHtml(activeCategory)}</span> category.
-              </div>
-              <p class="text-slate-400 text-xs">
-                Found <strong class="text-emerald-400 font-bold">${globalMatches.length}</strong> matching formulation${globalMatches.length === 1 ? '' : 's'} across other categories!
-              </p>
-              <div class="flex flex-wrap items-center justify-center gap-3">
-                <button type="button" onclick="filterCategory('All')" class="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer shadow-lg shadow-cyan-500/20 transition-all">
-                  View All ${globalMatches.length} Matches in Catalogue
-                </button>
-                <button type="button" onclick="setQuickSearch('')" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs cursor-pointer border border-slate-700 transition-all">
-                  Clear Search &amp; Browse ${escHtml(activeCategory)}
-                </button>
-              </div>
-            </div>
-          `;
-        } else {
-          grid.innerHTML = `
-            <div class="col-span-full py-12 text-center text-slate-500 text-xs space-y-2">
-              <p class="text-sm font-semibold text-slate-400">No formulations match your search criteria.</p>
-              <p class="text-slate-500 text-xs">Try searching by active molecule (e.g. Paracetamol, Amoxicillin, Pantoprazole, Amlodipine).</p>
-            </div>
-          `;
-        }
-        if (moreWrap) moreWrap.classList.add("hidden");
-        return;
-      }
 
-      // Render cards matching localhost CustomerPortalView layout
-      grid.innerHTML = slice.map(m => {
-        const cleanGeneric = m.generic_name ? m.generic_name.split('|')[0].trim() : "";
-        const mrp = parseFloat(m.mrp || 45);
-        const price = parseFloat(m.unit_price || mrp);
-        const hasDiscount = price < mrp - 0.5;
-        const hasColdChain = Boolean(m.requires_cold_chain || (m.category && m.category.toLowerCase().includes("insulin")));
-        const isRx = Boolean(m.prescription_required);
-        const stockUnits = m.stock_units || 0;
-        const cheapest = CHEAPEST_BY_GENERIC[cleanGeneric.toLowerCase()];
-        const hasGenericMatch = cheapest && cheapest.id !== m.id && parseFloat(cheapest.unit_price || cheapest.mrp) < price - 1;
-        const genericPrice = hasGenericMatch ? parseFloat(cheapest.unit_price || cheapest.mrp) : 0;
-        const genericSavings = hasGenericMatch ? (price - genericPrice).toFixed(0) : 0;
-        const genericSavingsPct = hasGenericMatch ? Math.round(((price - genericPrice) / price) * 100) : 0;
+# ---------------------------------------------------------------------------
+# 5. Customer Portal (Mirror of CustomerPortalView.tsx)
+# ---------------------------------------------------------------------------
+def render_customer_portal():
+    user = st.session_state.get("user")
+    is_auth = bool(user and user.get("email"))
 
-        return `
-          <div class="med-card bg-[#0e1626] border border-slate-800 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:border-slate-700 transition-all shadow-md">
-            <div class="space-y-1.5 min-w-0 flex-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-bold text-sm text-white">${escHtml(m.name)}</span>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-300 font-mono">
-                  ₹${price.toFixed(2)}
-                </span>
-                ${hasDiscount ? `<span class="text-[10px] text-slate-500 line-through font-mono">₹${mrp.toFixed(2)}</span>` : ''}
-                ${hasColdChain ? `<span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">2°C - 8°C Monitored</span>` : ''}
-                <span class="px-2 py-0.5 rounded-full text-[9px] font-bold ${
-                  isRx
-                    ? 'bg-amber-500/10 text-amber-400 border border-amber-500/30'
-                    : 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                }">${isRx ? 'Rx Required' : 'OTC Approved'}</span>
-              </div>
+    cart_count = 0
+    if is_auth:
+        cc, cres = api_call("get", "/api/cart")
+        if cc == 200:
+            cart_count = len((cres.get("cart") or {}).get("items") or [])
 
-              <div class="text-xs text-slate-400">
-                Active Molecule: <span class="text-slate-200 font-medium">${escHtml(cleanGeneric)}</span>
-                <span class="text-slate-500 text-[11px] block sm:inline sm:ml-2">· ${escHtml(m.dosage_form || 'Tablet')} · ${escHtml(m.manufacturer || 'Licensed GMP')} · ${stockUnits} units</span>
-              </div>
+    # Header Bar
+    h1, h2, h3, h4 = st.columns([2, 5, 2, 3])
+    if h1.button("<- All portals", key="cust_back"):
+        st.session_state["portal"] = "landing"
+        st.rerun()
+    h2.markdown(
+        '<div style="padding-top:6px;">'
+        '<span style="font-size:1.15rem;font-weight:800;color:#ffffff;">MediApp</span> '
+        '<span class="badge badge-emerald">Live DB Connected</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    if h3.button(f"Cart ({cart_count})", key="cust_cart_btn", use_container_width=True):
+        st.session_state["cart_open"] = not st.session_state.get("cart_open", False)
+        st.rerun()
+    with h4:
+        if is_auth:
+            if st.button(f"Sign Out ({user.get('full_name') or user.get('email')})", key="cust_signout", use_container_width=True):
+                sign_out()
+        else:
+            if st.button("Google Sign-In", key="cust_google_btn", type="primary", use_container_width=True):
+                start_customer_google_login()
 
-              <!-- Bioequivalent generic match callout matching localhost CustomerPortalView.tsx -->
-              ${hasGenericMatch ? `
-                <div class="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/40 text-[11px] text-emerald-400 font-medium mt-1">
-                  <i data-lucide="sparkles" class="h-3 w-3 text-emerald-400"></i>
-                  <span>Cheaper Generic: <strong>${escHtml(cheapest.name)}</strong> (₹${genericPrice.toFixed(2)}) · Save ${genericSavingsPct}% (₹${genericSavings})</span>
-                  <button onclick="addToCart(${cheapest.id}); toggleCart();" class="ml-2 font-bold underline text-cyan-400 hover:text-white cursor-pointer bg-transparent border-0 p-0">
-                    Switch &amp; Add
-                  </button>
-                </div>
-              ` : ''}
-            </div>
+    realtime_event_poller()
+    render_notice_banners()
 
-            <div class="flex items-center gap-2 shrink-0">
-              <button
-                onclick="addToCart(${m.id})"
-                class="px-3.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 text-xs font-bold transition-all cursor-pointer flex items-center gap-1 active:scale-95"
-              >
-                <i data-lucide="plus" class="h-3.5 w-3.5"></i>
-                <span>Add to Cart</span>
-              </button>
-            </div>
-          </div>
-        `;
-      }).join("");
+    if st.session_state.get("cart_open"):
+        render_cart_panel()
 
-      if (moreWrap && moreLbl) {
-        if (filtered.length > slice.length) {
-          moreWrap.classList.remove("hidden");
-          moreLbl.innerText = `Show More (${filtered.length - slice.length} remaining)`;
-        } else {
-          moreWrap.classList.add("hidden");
-        }
-      }
-
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
-
-    // 4. Cart & DDI Safety Operations
-    function toggleCart() {
-      const drawer = document.getElementById("cart-drawer");
-      const backdrop = document.getElementById("cart-drawer-backdrop");
-      if (!drawer) return;
-      const isClosed = drawer.classList.contains("translate-x-full") || drawer.classList.contains("hidden");
-      if (isClosed) {
-        drawer.classList.remove("translate-x-full", "hidden", "pointer-events-none");
-        drawer.setAttribute("aria-hidden", "false");
-        if (backdrop) backdrop.classList.remove("hidden");
-      } else {
-        drawer.classList.add("translate-x-full", "hidden", "pointer-events-none");
-        drawer.setAttribute("aria-hidden", "true");
-        if (backdrop) backdrop.classList.add("hidden");
-      }
-    }
-
-    function saveCartToStorage() {
-      try {
-        localStorage.setItem("mediapp_st_cart", JSON.stringify(cart));
-      } catch (e) {
-        console.warn("Failed to persist cart to localStorage:", e);
-      }
-    }
-
-    function loadCartFromStorage() {
-      try {
-        const raw = localStorage.getItem("mediapp_st_cart");
-        if (!raw) return;
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed) || parsed.length === 0) return;
-        const restored = [];
-        for (const item of parsed) {
-          if (!item || !item.id) continue;
-          const med = MEDICINES.find(m => m.id === item.id);
-          if (med) {
-            const qty = Math.max(1, Math.min(parseInt(item.qty, 10) || 1, 99));
-            restored.push({
-              id: med.id,
-              name: med.name,
-              generic: med.generic_name || "",
-              price: parseFloat(med.unit_price || med.mrp || 45),
-              rx: Boolean(med.prescription_required),
-              qty: qty
-            });
-          }
-        }
-        cart = restored;
-      } catch (e) {
-        console.warn("Failed to restore cart from localStorage:", e);
-      }
-    }
-
-    function addToCart(medId) {
-      const med = MEDICINES.find(m => m.id === medId);
-      if (!med) return;
-      const existing = cart.find(c => c.id === medId);
-      if (existing) {
-        existing.qty += 1;
-      } else {
-        cart.push({
-          id: med.id,
-          name: med.name,
-          generic: med.generic_name || "",
-          price: parseFloat(med.unit_price || med.mrp || 45),
-          rx: Boolean(med.prescription_required),
-          qty: 1
-        });
-      }
-      saveCartToStorage();
-      updateCartUI();
-      showToast(`Added ${med.name} to cart.`, true);
-    }
-
-    function updateCartQty(medId, delta) {
-      const item = cart.find(c => c.id === medId);
-      if (!item) return;
-      item.qty += delta;
-      if (item.qty <= 0) {
-        cart = cart.filter(c => c.id !== medId);
-      }
-      saveCartToStorage();
-      updateCartUI();
-    }
-
-    function detectCartDDIs() {
-      const alerts = [];
-      const generics = cart.map(c => ((c.generic || "") + " " + (c.name || "")).toLowerCase());
-      for (const rule of DDI_RULES) {
-        if (!rule.pair || rule.pair.length < 2) continue;
-        const a = rule.pair[0].toLowerCase();
-        const b = rule.pair[1].toLowerCase();
-        const hasA = generics.some(g => g.includes(a));
-        const hasB = generics.some(g => g.includes(b));
-        if (hasA && hasB) {
-          alerts.push(rule);
-        }
-      }
-      return alerts;
-    }
-
-    function updateCartUI() {
-      const badge = document.getElementById("cart-badge-count");
-      const list = document.getElementById("cart-items-list");
-      const ddiBox = document.getElementById("cart-ddi-alerts");
-      const subtotalEl = document.getElementById("cart-subtotal");
-      const feeEl = document.getElementById("cart-delivery-fee");
-      const totalEl = document.getElementById("cart-total");
-
-      const count = cart.reduce((acc, i) => acc + i.qty, 0);
-      if (count > 0) {
-        badge.innerText = count;
-        badge.classList.remove("hidden");
-      } else {
-        badge.classList.add("hidden");
-      }
-
-      if (ddiBox) {
-        const ddis = detectCartDDIs();
-        if (ddis.length > 0) {
-          ddiBox.classList.remove("hidden");
-          ddiBox.innerHTML = ddis.map(d => `
-            <div class="p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/50 text-xs">
-              <div class="font-bold text-rose-400 uppercase text-[10px]">DDI Alert (${escHtml(d.severity)}): ${escHtml(d.pair.join(' + '))}</div>
-              <div class="text-white font-semibold mt-0.5">${escHtml(d.title)}</div>
-              <div class="text-slate-300 text-[11px] mt-0.5">${escHtml(d.management)}</div>
-            </div>
-          `).join("");
-        } else {
-          ddiBox.classList.add("hidden");
-          ddiBox.innerHTML = "";
-        }
-      }
-
-      if (cart.length === 0) {
-        list.innerHTML = `<div class="py-12 text-center text-slate-500 text-xs">Your cart is currently empty.</div>`;
-        subtotalEl.innerText = "₹0.00";
-        if (feeEl) { feeEl.innerText = "FREE"; feeEl.className = "font-mono text-emerald-400 font-semibold"; }
-        totalEl.innerText = "₹0.00";
-        return;
-      }
-
-      let subtotal = 0;
-      list.innerHTML = cart.map(item => {
-        const itemTotal = item.price * item.qty;
-        subtotal += itemTotal;
-        return `
-          <div class="py-3 flex items-center justify-between text-xs">
-            <div class="min-w-0 pr-2">
-              <span class="font-bold text-white block truncate">${escHtml(item.name)}</span>
-              <span class="text-[10px] text-slate-400 font-mono">₹${item.price.toFixed(2)} each ${item.rx ? '· Rx' : '· OTC'}</span>
-            </div>
-            <div class="flex items-center gap-2 shrink-0">
-              <button onclick="updateCartQty(${item.id}, -1)" class="w-6 h-6 rounded bg-slate-800 text-slate-300 flex items-center justify-center font-bold hover:bg-slate-700 cursor-pointer">-</button>
-              <span class="font-mono text-white font-semibold">${item.qty}</span>
-              <button onclick="updateCartQty(${item.id}, 1)" class="w-6 h-6 rounded bg-slate-800 text-slate-300 flex items-center justify-center font-bold hover:bg-slate-700 cursor-pointer">+</button>
-              <span class="font-mono font-bold text-cyan-400 ml-1">₹${itemTotal.toFixed(2)}</span>
-            </div>
-          </div>
-        `;
-      }).join("");
-
-      const fee = subtotal >= 299 ? 0 : 25;
-      subtotalEl.innerText = "₹" + subtotal.toFixed(2);
-      if (feeEl) {
-        feeEl.innerText = fee === 0 ? "FREE" : "₹" + fee.toFixed(2);
-        feeEl.className = fee === 0 ? "font-mono text-emerald-400 font-semibold" : "font-mono text-slate-300 font-semibold";
-      }
-      totalEl.innerText = "₹" + (subtotal + fee).toFixed(2);
-    }
-
-    let selectedPaymentMode = "COD";
-    function selectPaymentMode(mode) {
-      selectedPaymentMode = mode;
-      ["cod", "upi", "card"].forEach(m => {
-        const btn = document.getElementById("pay-mode-" + m);
-        if (!btn) return;
-        if (m.toUpperCase() === mode) {
-          btn.className = "pay-mode-btn py-1.5 px-2 rounded-xl border border-cyan-500 bg-cyan-950/40 text-cyan-300 font-bold text-center cursor-pointer";
-        } else {
-          btn.className = "pay-mode-btn py-1.5 px-2 rounded-xl border border-slate-800 bg-slate-900/40 text-slate-400 font-semibold text-center hover:text-white cursor-pointer";
-        }
-      });
-    }
-
-    function placeOrder() {
-      if (!USER || !USER.email || USER.provider !== "google") {
-        showToast("Google sign-in required: Please sign in as a customer before placing an order.", false);
-        initiateGoogleAuth("customer");
-        return;
-      }
-      if (USER.role && USER.role !== "customer" && USER.role !== "patient") {
-        showToast("Unauthorized: Customer orders must be placed with a customer account (Current role: " + USER.role + ").", false);
-        return;
-      }
-      if (cart.length === 0) {
-        showToast("Cart is empty. Add medicines first.");
-        return;
-      }
-      const needsRx = cart.some(c => c.rx) && !rxUploaded;
-      if (needsRx) {
-        showToast("Cart includes Rx medicines. Please scan/upload prescription first.", false);
-        switchCustomerTab("scanner");
-        toggleCart();
-        return;
-      }
-      const subtotal = cart.reduce((acc, i) => acc + i.price * i.qty, 0);
-      const total = subtotal + (subtotal >= 299 ? 0 : 25);
-      const otp = String(Math.floor(100000 + Math.random() * 900000));
-      const newOrderId = "ORD-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000);
-      const primaryPharm = PHARMACIES[0] || { name: "Apollo Pharmacy - Indiranagar", city: "Bengaluru" };
-      const addr = document.getElementById("cart-delivery-address")?.value || "Flat 402, Green Glen Layout, Bellandur, Bengaluru 560103";
-
-      ORDERS.unshift({
-        id: newOrderId,
-        total_amount: total,
-        order_status: "READY_FOR_PICKUP",
-        created_at: new Date().toISOString(),
-        delivery_otp: otp,
-        pharmacy_name: primaryPharm.name,
-        pharmacy_city: primaryPharm.city,
-        delivery_address: addr,
-        payment_method: selectedPaymentMode,
-        customer_name: (USER && USER.name) ? USER.name : "Patient (Customer)"
-      });
-
-      cart = [];
-      saveCartToStorage();
-      updateCartUI();
-      toggleCart();
-      renderPharmacyView();
-      renderAdminView();
-      renderDeliveryView();
-      showToast(`Order #${newOrderId} placed (${selectedPaymentMode})! Delivery OTP: ${otp}`, true);
-    }
-
-    let lastDetectedRxMeds = [];
-
-    // 5. Prescription OCR Scanner matching localhost CustomerPortalView.tsx
-    function getDetectedRxMeds() {
-      return [
-        findMedicineByTerms(["telma 40", "telmisartan"]),
-        findMedicineByTerms(["atorva 20", "atorvastatin"]),
-        findMedicineByTerms(["ecosprin 75", "aspirin"])
-      ].filter(Boolean);
-    }
-
-    function matchMedicinesFromText(extractedText) {
-      if (!extractedText || typeof extractedText !== "string") return [];
-      const lower = extractedText.toLowerCase();
-      const matched = [];
-      for (const m of MEDICINES) {
-        const n = (m.name || "").toLowerCase();
-        const g = (m.generic_name || "").toLowerCase();
-        const baseName = n.split(" ")[0].replace(/[^a-z0-9]/g, "");
-        const genBase = g.split(" ")[0].replace(/[^a-z0-9]/g, "");
-        if (baseName.length >= 4 && lower.includes(baseName)) {
-          if (!matched.some(item => item.id === m.id)) matched.push(m);
-        } else if (genBase.length >= 5 && lower.includes(genBase)) {
-          if (!matched.some(item => item.id === m.id)) matched.push(m);
-        }
-      }
-      return matched.slice(0, 6);
-    }
-
-    function renderScanResults(meds) {
-      const beam = document.getElementById("scanner-laser-beam");
-      const indicator = document.getElementById("scanner-status-indicator");
-      const resultsSec = document.getElementById("scanner-results-section");
-      const matchedList = document.getElementById("scanner-matched-items");
-
-      if (beam) beam.classList.add("hidden");
-      if (indicator) indicator.classList.add("hidden");
-
-      if (meds.length > 0) {
-        rxUploaded = true;
-        lastDetectedRxMeds = meds;
-        if (matchedList) {
-          matchedList.innerHTML = meds.map(m => `
-            <div class="p-3 rounded-xl bg-[#0e1626] border border-slate-800 flex items-center justify-between text-xs">
-              <div>
-                <div class="font-bold text-white">${escHtml(m.name)}</div>
-                <div class="text-slate-400 text-[11px]">${escHtml(m.generic_name)} · ₹${parseFloat(m.unit_price || m.mrp).toFixed(2)}</div>
-              </div>
-              <button
-                onclick="addToCart(${m.id})"
-                class="px-3 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs cursor-pointer"
-              >
-                Add to Cart
-              </button>
-            </div>
-          `).join("");
-        }
-        if (resultsSec) resultsSec.classList.remove("hidden");
-        try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-        showToast(`Prescription OCR reading completed: ${meds.length} formulation(s) resolved!`, true);
-      } else {
-        rxUploaded = false;
-        lastDetectedRxMeds = [];
-        if (matchedList) {
-          matchedList.innerHTML = `
-            <div class="p-4 rounded-xl bg-amber-950/30 border border-amber-800/40 text-amber-200 text-xs text-left space-y-1.5">
-              <div class="font-bold text-amber-300 uppercase tracking-wider">Unreadable / No Formulations Extracted</div>
-              <p class="text-[11px] text-slate-300 leading-relaxed">
-                Honest OCR processing found no recognizable drug formulations in the uploaded document. Please upload a clear clinical prescription with legible drug names.
-              </p>
-            </div>
-          `;
-        }
-        if (resultsSec) resultsSec.classList.remove("hidden");
-        try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-        showToast("Prescription OCR: No recognizable medications found in document.", false);
-      }
-    }
-
-    function triggerSamplePrescriptionScan(selectedFile) {
-      const beam = document.getElementById("scanner-laser-beam");
-      const idle = document.getElementById("scanner-idle-overlay");
-      const indicator = document.getElementById("scanner-status-indicator");
-      const resultsSec = document.getElementById("scanner-results-section");
-
-      if (idle) idle.classList.add("hidden");
-      if (beam) beam.classList.remove("hidden");
-      if (indicator) indicator.classList.remove("hidden");
-      if (resultsSec) resultsSec.classList.add("hidden");
-
-      if (!selectedFile) {
-        // Clinical Sample Scan (Dr. Arvind Kapoor: Telma 40, Atorva 20, Ecosprin 75)
-        setTimeout(() => {
-          const meds = getDetectedRxMeds();
-          renderScanResults(meds);
-        }, 1000);
-        return;
-      }
-
-      // Check if file is image and Tesseract.js is available
-      if (typeof Tesseract !== "undefined" && selectedFile.type && selectedFile.type.startsWith("image/")) {
-        Tesseract.recognize(selectedFile, 'eng')
-          .then(({ data: { text } }) => {
-            const meds = matchMedicinesFromText(text);
-            renderScanResults(meds);
-          })
-          .catch(() => {
-            renderScanResults([]);
-          });
-        return;
-      }
-
-      // For PDF or text documents: read raw text stream
-      const textReader = new FileReader();
-      textReader.onload = function(evt) {
-        const rawContent = evt.target && typeof evt.target.result === "string" ? evt.target.result : "";
-        const meds = matchMedicinesFromText(rawContent);
-        renderScanResults(meds);
-      };
-      textReader.onerror = function() {
-        renderScanResults([]);
-      };
-      textReader.readAsText(selectedFile);
-    }
-
-    function handleCustomerRxUpload(input) {
-      if (input.files && input.files[0]) {
-        const file = input.files[0];
-        const reader = new FileReader();
-        reader.onload = function(e) {
-          const img = document.getElementById("scanner-image-preview");
-          if (img && typeof e.target.result === "string" && e.target.result.startsWith("data:image")) {
-            img.src = e.target.result;
-          }
-          triggerSamplePrescriptionScan(file);
-        };
-        reader.readAsDataURL(file);
-      }
-    }
-
-    function addAllDetectedRxToCart() {
-      if (!rxUploaded || lastDetectedRxMeds.length === 0) {
-        showToast("No valid prescription medicines detected to add.", false);
-        return;
-      }
-      lastDetectedRxMeds.forEach(m => addToCart(m.id));
-      toggleCart();
-      showToast(`Added all ${lastDetectedRxMeds.length} detected formulation(s) to cart!`, true);
-    }
-
-    // 6. AI Clinical Ailment Specialist matching localhost CustomerPortalView.tsx
-    function setAilmentQueryAndAssess(phrase) {
-      const input = document.getElementById("ailment-symptom-input");
-      if (input) input.value = phrase;
-      handleAilmentAssess();
-    }
-
-    function handleAilmentAssess() {
-      const raw = (document.getElementById("ailment-symptom-input").value || "").toLowerCase().trim();
-      if (!raw) {
-        showToast("Please describe symptoms first.");
-        return;
-      }
-
-      // Acute Emergency Red Flags
-      if (/chest pain|crushing|left arm|breathing|dyspnea|stroke|slurred|paralysis|unconscious|seizure|anaphylaxis|poison|bleeding heavily/.test(raw)) {
-        if (/stroke|slurred|paralysis|unconscious/.test(raw) && AILMENT_KB["neurological_stroke_emergency"]) {
-          renderAilmentTriageOutput("neurological_stroke_emergency");
-          return;
-        }
-        if (AILMENT_KB["cardiovascular_chest_emergency"]) {
-          renderAilmentTriageOutput("cardiovascular_chest_emergency");
-          return;
-        }
-      }
-
-      // Keyword match across 27 conditions
-      let bestKey = null;
-      let bestScore = 0;
-      for (const [k, entry] of Object.entries(AILMENT_KB)) {
-        const hay = (entry.title + " " + entry.category + " " + (entry.symptoms || []).join(" ")).toLowerCase();
-        const words = raw.split(/\s+/).filter(w => w.length > 2);
-        let score = 0;
-        words.forEach(w => { if (hay.includes(w)) score += 1; });
-        if (score > bestScore) { bestScore = score; bestKey = k; }
-      }
-      if (bestKey && bestScore > 0) {
-        renderAilmentTriageOutput(bestKey);
-      } else {
-        renderDynamicAilmentOutput(raw);
-      }
-    }
-
-    function renderDynamicAilmentOutput(raw) {
-      const outBox = document.getElementById("ailment-triage-output");
-      if (!outBox) return;
-
-      const queryTokens = raw.split(/\s+/).filter(w => w.length > 2);
-      const matchedMeds = MEDICINES.filter(m =>
-        !m.prescription_required &&
-        queryTokens.some(t =>
-          (m.name && m.name.toLowerCase().includes(t)) ||
-          (m.generic_name && m.generic_name.toLowerCase().includes(t)) ||
-          (m.category && m.category.toLowerCase().includes(t))
+    if st.session_state.get("pending_cart_action") and not is_auth:
+        st.warning(
+            f"Sign in with Google to add **{st.session_state['pending_cart_action'].get('name', 'medicine')}** to your cart."
         )
-      );
+        pc1, pc2 = st.columns(2)
+        if pc1.button("Continue with Google", key="pending_cart_google", type="primary"):
+            start_customer_google_login()
+        if pc2.button("Cancel", key="pending_cart_cancel"):
+            st.session_state["pending_cart_action"] = None
+            st.rerun()
 
-      const capitalizedRaw = raw.charAt(0).toUpperCase() + raw.slice(1);
-      const primaryMed = matchedMeds[0] || MEDICINES.find(m => !m.prescription_required) || null;
+    st.markdown(
+        '<div style="padding:0.5rem 0 1rem 0;">'
+        '<h2 style="margin:0;color:#ffffff;font-weight:800;">MediApp Substitutes</h2>'
+        '<p style="margin:4px 0 0 0;color:#94a3b8;font-size:0.9rem;">Get authentic, lower-cost generic medicines from verified nearby pharmacies.</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
-      outBox.innerHTML = `
-        <div class="bg-[#0e1626] border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
-          <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
-            <div>
-              <span class="text-[10px] font-bold text-cyan-400 uppercase tracking-wider block">Tailored Clinical Triage</span>
-              <h4 class="text-base font-bold text-white font-heading">${escHtml(capitalizedRaw)}</h4>
-            </div>
-            <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">
-              General Symptom Assessment
-            </span>
-          </div>
+    tabs = st.tabs(["A-Z Brand Search", "AI Prescription Scanner", "AI Ailment Specialist", "My Orders"])
 
-          <div class="space-y-3 text-slate-300">
-            <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">1. Condition Context</span>
-              <p class="text-[11px] leading-relaxed">
-                Analysis for reported symptoms: "${escHtml(raw)}". Symptoms of this nature typically involve acute local discomfort, mild inflammatory or mucosal response, or musculoskeletal exertion. Clinical self-care protocols focus on resting the affected area, adequate hydration, and conservative OTC symptom control.
-              </p>
-            </div>
-
-            <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">2. Non-Pharmacological Self-Care</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
-                <li>Rest the affected area and avoid aggravating physical, environmental, or dietary triggers.</li>
-                <li>Maintain optimal fluid intake (2-2.5L water daily) and gentle oral nourishment.</li>
-                <li>Monitor symptom trajectory over a 48-hour observation window.</li>
-              </ul>
-            </div>
-
-            <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">3. Over-The-Counter Regimen</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
-                ${primaryMed ? `
-                  <li><span class="text-white font-semibold">${escHtml(primaryMed.generic_name || primaryMed.name)}</span> — As directed on package label (take with water after food; max 3 consecutive days for acute relief).</li>
-                ` : `
-                  <li>Mild supportive OTC formulation as indicated on product packaging. Observe dosing and food timing.</li>
-                `}
-              </ul>
-              ${primaryMed ? `
-                <div class="mt-2 pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
-                  <div>
-                    <span class="text-white font-bold block">${escHtml(primaryMed.name)}</span>
-                    <span class="text-[11px] text-cyan-400 font-mono">₹${parseFloat(primaryMed.unit_price || primaryMed.mrp).toFixed(2)} · In Dispensary Stock</span>
-                  </div>
-                  <button onclick="addToCart(${primaryMed.id}); toggleCart();" class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer">
-                    Add to Cart
-                  </button>
-                </div>
-              ` : ''}
-            </div>
-
-            <div class="p-3 rounded-xl bg-rose-950/20 border border-rose-500/20 text-rose-200">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-rose-400 block mb-0.5">4. Acute Red Flags &amp; Warning Signs</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
-                <li>Sudden severe worsening of pain or incapacitating symptoms.</li>
-                <li>Development of high fever (>38.5°C / 101.3°F), chills, or altered sensorium.</li>
-                <li>Shortness of breath, chest constriction, or signs of allergic anaphylaxis.</li>
-              </ul>
-            </div>
-
-            <div class="p-3 rounded-xl bg-amber-950/20 border border-amber-500/20 text-amber-200">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-amber-400 block mb-0.5">5. Physician Referral Criteria</span>
-              <p class="text-[11px]">
-                Consult a physician or primary healthcare specialist if symptoms do not significantly improve within 48 to 72 hours, or immediately if any of the acute red flags above develop.
-              </p>
-            </div>
-          </div>
-        </div>
-      `;
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
-
-    function renderAilmentTriageOutput(condKey) {
-      const data = AILMENT_KB[condKey] || Object.values(AILMENT_KB)[0];
-      if (!data) return;
-
-      const isEmergency = data.urgency === "emergency";
-      const outBox = document.getElementById("ailment-triage-output");
-      if (!outBox) return;
-
-      const keywords = data.inventory_keywords || [];
-      const matchedMed = MEDICINES.find(m =>
-        !m.prescription_required &&
-        keywords.some(kw =>
-          (m.name && m.name.toLowerCase().includes(kw.toLowerCase())) ||
-          (m.generic_name && m.generic_name.toLowerCase().includes(kw.toLowerCase()))
+    # --- TAB 1: A-Z Brand Search ---
+    with tabs[0]:
+        sc1, sc2 = st.columns([5, 2])
+        q = sc1.text_input(
+            "Search Medicines",
+            value=st.session_state.get("cust_search_q", ""),
+            placeholder="Search 250,000+ brands (e.g. Augmentin, Dolo, Pan-D, Azee, Allegra)...",
+            label_visibility="collapsed",
         )
-      );
+        categories = ["All", "Analgesic", "Antibiotic", "Antacid", "Cardiovascular", "Antidiabetic", "Respiratory", "Dermatology"]
+        cat = sc2.selectbox("Category", categories, index=categories.index(st.session_state.get("cust_category", "All")), label_visibility="collapsed")
+        st.session_state["cust_search_q"] = q
+        st.session_state["cust_category"] = cat
 
-      const selfCareList = (data.self_care || []).map(s => `<li>${escHtml(s)}</li>`).join("");
-      const otcList = (data.otc_regimen || []).map(o =>
-        `<li><span class="text-white font-semibold">${escHtml(o.molecule)}</span> — ${escHtml(o.dosage)} (${escHtml(o.timing)}; max ${escHtml(o.duration)})</li>`
-      ).join("") || "<li>No self-medication OTC therapy advised.</li>";
-      const redFlagList = (data.red_flags || []).map(r => `<li>${escHtml(r)}</li>`).join("");
+        if not q.strip() and cat == "All":
+            ec1, ec2 = st.columns(2)
+            ec1.markdown(
+                '<div class="medi-card"><div class="medi-kpi-label" style="color:#22d3ee;">EXTENSIVE A-Z SUBSTITUTE DATABASE</div>'
+                '<div style="font-size:13px;color:#cbd5e1;">Search across branded formulations and immediately discover bioequivalent generics with verified ₹ and % savings.</div></div>',
+                unsafe_allow_html=True,
+            )
+            ec2.markdown(
+                '<div class="medi-card"><div class="medi-kpi-label" style="color:#fbbf24;">PROACTIVE SAFETY WARNINGS</div>'
+                '<div style="font-size:13px;color:#cbd5e1;">Schedule H/X prescription controls, cold-chain 2°C - 8°C monitoring, and live Drug-Drug Interaction screening.</div></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            params: dict[str, Any] = {"limit": 24}
+            if q.strip():
+                params["q"] = q.strip()
+            if cat != "All":
+                params["category"] = cat
+            mcode, mres = api_call("get", "/api/medicines", params=params)
+            meds = mres.get("medicines", []) if mcode == 200 else []
+            st.markdown(f"**FOUND {len(meds)} BRANDS & BIOEQUIVALENT SUBSTITUTES:**")
+            if not meds:
+                st.info("No matching medicines found. Try another brand or generic molecule.")
+            if "generic_alt_cache" not in st.session_state:
+                st.session_state["generic_alt_cache"] = {}
+            alt_cache = st.session_state["generic_alt_cache"]
 
-      outBox.innerHTML = `
-        <div class="bg-[#0e1626] border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
-          ${isEmergency ? `
-            <div class="p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 space-y-1">
-              <div class="font-bold text-rose-400 uppercase tracking-wider text-xs">
-                Emergency Red-Flag Alert (Call 112 / 911 Immediately)
-              </div>
-              <p class="text-[11px] leading-relaxed">
-                Critical symptoms detected. Do NOT wait for pharmacy delivery or take self-medication. Seek emergency department triage immediately.
-              </p>
-            </div>
-          ` : ''}
+            for m in meds:
+                mid = int(m["id"])
+                mrp = float(m.get("mrp") or m.get("unit_price") or 0)
+                price = float(m.get("unit_price") or mrp)
+                rx_badge = '<span class="badge badge-amber">Rx Required</span>' if m.get("prescription_required") or m.get("requires_prescription") else '<span class="badge badge-emerald">OTC Approved</span>'
+                cold_badge = ' <span class="badge badge-cyan">Cold-Chain 2°C - 8°C</span>' if m.get("cold_chain") else ""
 
-          <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
-            <div>
-              <span class="text-[10px] font-bold text-cyan-400 uppercase tracking-wider block">Clinical Triage Assessment</span>
-              <h4 class="text-base font-bold text-white font-heading">${escHtml(data.title)}</h4>
-            </div>
-            <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${isEmergency ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40' : 'bg-cyan-500/10 text-cyan-300 border border-cyan-500/30'}">
-              ${escHtml(data.category)}
-            </span>
-          </div>
+                if mid not in alt_cache:
+                    ac, ares = api_call("get", f"/api/medicines/{mid}/generic-alternatives")
+                    alts = ares.get("alternatives", []) if ac == 200 else []
+                    cheaper = next(
+                        (
+                            a
+                            for a in alts
+                            if float(a.get("mrp") or a.get("unit_price") or a.get("price") or 0) < price
+                            and float(a.get("savings_pct") or 0) > 0
+                        ),
+                        None,
+                    )
+                    alt_cache[mid] = cheaper
+                cheaper = alt_cache.get(mid)
 
-          <div class="space-y-3 text-slate-300">
-            <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">1. Condition Context</span>
-              <p class="text-[11px] leading-relaxed">${escHtml(data.context)}</p>
-            </div>
+                savings_html = ""
+                if cheaper:
+                    sav_pct = float(cheaper.get("savings_pct") or 0)
+                    sav_price = float(cheaper.get("mrp") or cheaper.get("unit_price") or cheaper.get("price") or 0)
+                    savings_html = f'<div style="margin-top:6px;"><span class="badge badge-emerald">Cheaper Generic: {html.escape(str(cheaper["name"]))} (₹{sav_price:.1f}) · Save {sav_pct:.1f}%</span></div>'
 
-            <div>
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-0.5">2. Non-Pharmacological Self-Care</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">${selfCareList}</ul>
-            </div>
+                render_html(
+                    f"""
+                    <div class="medi-card">
+                        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+                            <div>
+                                <div style="font-size:1rem;font-weight:700;color:#ffffff;">{html.escape(str(m.get("name", "")))} {rx_badge}{cold_badge}</div>
+                                <div style="font-size:12px;color:#94a3b8;margin-top:3px;">Active Molecule: <b>{html.escape(str(m.get("generic_name", "")))}</b> · {html.escape(str(m.get("dosage_form", "Tablet")))} {html.escape(str(m.get("strength", "")))}</div>
+                                {savings_html}
+                            </div>
+                            <div style="text-align:right;">
+                                <div style="font-size:1.15rem;font-weight:800;color:#22d3ee;">₹{price:.2f}</div>
+                                <div style="font-size:11px;color:#64748b;">Stock: {int(m.get("stock_quantity") or 0)}</div>
+                            </div>
+                        </div>
+                    </div>
+                    """
+                )
+                bc1, bc2 = st.columns([4, 1])
+                if bc2.button("Add to Cart", key=f"add_med_{mid}", type="primary", use_container_width=True):
+                    if not is_auth:
+                        st.session_state["pending_cart_action"] = {"medicine_id": mid, "name": m.get("name")}
+                        st.rerun()
+                    else:
+                        ac, ares = api_call("post", "/api/cart/items", json_data={"medicine_id": mid, "quantity": 1})
+                        if ac in (200, 201):
+                            st.session_state["live_notice"] = f"Added {m.get('name')} to your cart."
+                            st.rerun()
+                        else:
+                            st.error(ares.get("error", "Unable to add to cart."))
 
-            <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">3. Over-The-Counter Regimen</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">${otcList}</ul>
-              ${matchedMed && !isEmergency ? `
-                <div class="mt-2 pt-2 border-t border-slate-800 flex items-center justify-between gap-2">
-                  <div>
-                    <span class="text-white font-bold block">${escHtml(matchedMed.name)}</span>
-                    <span class="text-[11px] text-cyan-400 font-mono">₹${parseFloat(matchedMed.unit_price || matchedMed.mrp).toFixed(2)} · In Dispensary Stock</span>
-                  </div>
-                  <button onclick="addToCart(${matchedMed.id}); toggleCart();" class="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer">
-                    Add to Cart
-                  </button>
+    # --- TAB 2: AI Prescription Scanner ---
+    with tabs[1]:
+        st.markdown("### Clinical OCR Handwriting & Document Engine")
+        st.caption("Upload a prescription image (PNG/JPG) or PDF to extract verified medicines and check Drug-Drug Interactions.")
+        up_file = st.file_uploader("Upload Image / PDF", type=["png", "jpg", "jpeg", "pdf"], key="rx_uploader")
+        sc_b1, sc_b2 = st.columns(2)
+        if sc_b1.button("Scan Uploaded Prescription", key="btn_scan_upload", type="primary", use_container_width=True):
+            if not up_file:
+                st.warning("Please upload a prescription image or PDF first.")
+            else:
+                endpoint = "/api/prescriptions/upload" if is_auth else "/api/prescriptions/scan"
+                rc, rres = api_call(
+                    "post",
+                    endpoint,
+                    files={"file": (up_file.name, up_file.getvalue(), up_file.type or "application/octet-stream")},
+                )
+                st.session_state["scan_result"] = (rc, rres)
+        if sc_b2.button("Scan Clinical Sample", key="btn_scan_sample", use_container_width=True):
+            sample_path = os.path.join("tests", "test_prescriptions", "rx_01_cardiology_printed.png")
+            if os.path.exists(sample_path):
+                with open(sample_path, "rb") as f:
+                    raw = f.read()
+                endpoint = "/api/prescriptions/upload" if is_auth else "/api/prescriptions/scan"
+                rc, rres = api_call("post", endpoint, files={"file": ("rx_01_cardiology_printed.png", raw, "image/png")})
+                st.session_state["scan_result"] = (rc, rres)
+            else:
+                st.error("Sample prescription file not found.")
+
+        if st.session_state.get("scan_result"):
+            rc, rres = st.session_state["scan_result"]
+            if rc in (200, 201):
+                matched = rres.get("matched_medicines") or rres.get("detected_medicines") or []
+                st.success(f"OCR Extraction Complete — Matched {len(matched)} medicine(s).")
+                if rres.get("extracted_text"):
+                    with st.expander("Extracted Prescription Text"):
+                        st.code(rres["extracted_text"])
+                for idx, mm in enumerate(matched):
+                    if isinstance(mm, str):
+                        med_name = mm
+                        gen_name = ""
+                        med_id = None
+                        unit_p = 0.0
+                        mc_code, mc_res = api_call("get", "/api/medicines", params={"q": mm, "limit": 1})
+                        if mc_code == 200 and (mc_res.get("medicines") or []):
+                            first_med = mc_res["medicines"][0]
+                            med_id = first_med.get("id")
+                            med_name = first_med.get("name") or mm
+                            gen_name = first_med.get("generic_name") or ""
+                            unit_p = float(first_med.get("unit_price") or first_med.get("mrp") or 0)
+                    elif isinstance(mm, dict):
+                        med_obj = mm.get("matched_medicine") if isinstance(mm.get("matched_medicine"), dict) else mm
+                        med_id = med_obj.get("id") or mm.get("medicine_id")
+                        med_name = med_obj.get("name") or mm.get("detected_name") or mm.get("name") or "Medicine"
+                        gen_name = med_obj.get("generic_name") or mm.get("generic_name") or ""
+                        unit_p = float(med_obj.get("unit_price") or med_obj.get("mrp") or mm.get("mrp") or 0)
+                    else:
+                        continue
+                    mc1, mc2 = st.columns([4, 1])
+                    mc1.markdown(f"**{med_name}** ({gen_name}) — ₹{unit_p:.2f}")
+                    if med_id and mc2.button("Add", key=f"rx_add_{med_id}_{idx}"):
+                        if not is_auth:
+                            st.session_state["pending_cart_action"] = {"medicine_id": int(med_id), "name": med_name}
+                            st.rerun()
+                        else:
+                            api_call("post", "/api/cart/items", json_data={"medicine_id": int(med_id), "quantity": 1})
+                            st.session_state["live_notice"] = f"Added {med_name} to your cart."
+                            st.rerun()
+            else:
+                st.error(rres.get("error", "Unable to read prescription. Ensure the image is clear and legible."))
+
+    # --- TAB 3: AI Ailment Specialist ---
+    with tabs[2]:
+        st.markdown("### AI Ailment Specialist & Symptom Triage")
+        chips = [
+            "Acid reflux & heartburn",
+            "Mild acute fever & chills",
+            "Tension headache & eye strain",
+            "Seasonal allergies & hives",
+            "Loose motions & diarrhea",
+            "Sore throat & painful swallowing",
+            "Mouth ulcers & canker sores",
+            "Muscle sprain & sports strain",
+            "Nausea & motion sickness",
+            "Gas & abdominal bloating",
+        ]
+        chip_cols = st.columns(5)
+        for idx, ch in enumerate(chips):
+            if chip_cols[idx % 5].button(ch, key=f"chip_{idx}", use_container_width=True):
+                ac, ares = api_call("post", "/api/ai/consult", json_data={"query": ch})
+                st.session_state["ailment_result"] = (ac, ares)
+
+        sym_text = st.text_area("Describe symptoms in plain words...", key="ailment_input", height=90)
+        if st.button("Assess Symptoms", key="btn_assess_ailment", type="primary"):
+            if sym_text.strip():
+                ac, ares = api_call("post", "/api/ai/consult", json_data={"query": sym_text.strip()})
+                st.session_state["ailment_result"] = (ac, ares)
+            else:
+                st.warning("Please enter your symptoms.")
+
+        if st.session_state.get("ailment_result"):
+            ac, ares = st.session_state["ailment_result"]
+            if ac == 200:
+                payload = ares.get("result") or ares
+                if payload.get("is_emergency"):
+                    st.error(payload.get("emergency_message") or "EMERGENCY ALERT: Seek immediate emergency care (112 / 911).")
+                render_html(f'<div class="medi-card">{payload.get("response", "")}</div>')
+                recs = payload.get("recommended_medicines") or []
+                if recs:
+                    st.markdown("**LIVE STOCK VERIFIED DISPENSARY FORMULATIONS**")
+                    for rm in recs:
+                        rc1, rc2 = st.columns([4, 1])
+                        rc1.markdown(
+                            f"**{rm.get('name')}** · {rm.get('generic_name', '')} · ₹{float(rm.get('unit_price') or rm.get('mrp') or 0):.2f} "
+                            f"(`{int(rm.get('stock_quantity') or 0)} in stock`)"
+                        )
+                        if rc2.button("Add", key=f"ai_add_{rm['id']}"):
+                            if not is_auth:
+                                st.session_state["pending_cart_action"] = {"medicine_id": int(rm["id"]), "name": rm.get("name")}
+                                st.rerun()
+                            else:
+                                api_call("post", "/api/cart/items", json_data={"medicine_id": int(rm["id"]), "quantity": 1})
+                                st.session_state["live_notice"] = f"Added {rm.get('name')} to your cart."
+                                st.rerun()
+            else:
+                st.error(ares.get("error", "AI Ailment Specialist is currently unavailable."))
+
+    # --- TAB 4: My Orders ---
+    with tabs[3]:
+        if not is_auth:
+            st.markdown('<div class="medi-card" style="text-align:center;padding:2rem;">', unsafe_allow_html=True)
+            st.markdown("### Sign in to view your orders")
+            st.caption("Track real-time pharmacy preparation, delivery partner assignment, and order history.")
+            if st.button("Continue with Google", key="orders_google_btn", type="primary"):
+                start_customer_google_login()
+            st.markdown("</div>", unsafe_allow_html=True)
+        else:
+            oc, ores = api_call("get", "/api/orders")
+            all_orders = ores.get("orders", []) if oc == 200 else []
+            filt = st.radio("Filter Orders", ["Current", "Completed", "Cancelled", "Rejected"], horizontal=True)
+            filtered = []
+            for o in all_orders:
+                s = str(o.get("order_status", "")).upper()
+                if filt == "Current" and s in ("PLACED", "PENDING_VERIFICATION", "PRESCRIPTION_VERIFIED", "ACCEPTED", "PREPARING", "PACKED", "READY_FOR_PICKUP", "OUT_FOR_DELIVERY", "IN_TRANSIT", "PICKED_UP"):
+                    filtered.append(o)
+                elif filt == "Completed" and s == "DELIVERED":
+                    filtered.append(o)
+                elif filt == "Cancelled" and s == "CANCELLED":
+                    filtered.append(o)
+                elif filt == "Rejected" and s == "REJECTED":
+                    filtered.append(o)
+
+            if not filtered:
+                st.info(f"No {filt.lower()} orders found.")
+            for o in filtered:
+                render_html(
+                    f"""
+                    <div class="medi-card">
+                        <div style="display:flex;justify-content:space-between;align-items:center;">
+                            <div>
+                                <span style="font-weight:800;color:#ffffff;">Order #{html.escape(str(o.get("id")))}</span>
+                                <span style="color:#94a3b8;font-size:12px;"> · {html.escape(str(o.get("pharmacy_name", "")))}</span>
+                            </div>
+                            <div>{status_badge(str(o.get("order_status", "")))} <b style="color:#22d3ee;margin-left:8px;">₹{float(o.get("total_amount", 0)):.2f}</b></div>
+                        </div>
+                        <div style="font-size:12px;color:#94a3b8;margin-top:6px;">Placed: {html.escape(str(o.get("created_at", "")))} · Address: {html.escape(str(o.get("delivery_address", "")))}</div>
+                    </div>
+                    """
+                )
+                oc1, oc2 = st.columns([1, 1])
+                if oc1.button("Inspect Timeline", key=f"cust_inspect_{o['id']}"):
+                    st.session_state["selected_order_detail_id"] = o["id"]
+                if str(o.get("order_status", "")).upper() in ("PLACED", "ACCEPTED", "PENDING_VERIFICATION"):
+                    if oc2.button("Cancel Order", key=f"cust_cancel_{o['id']}"):
+                        cc, cres = api_call("post", f"/api/orders/{o['id']}/cancel", json_data={"reason": "Customer requested cancellation"})
+                        if cc == 200:
+                            st.session_state["live_notice"] = f"Order #{o['id']} cancelled."
+                            st.rerun()
+                        else:
+                            st.error(cres.get("error", "Cannot cancel order."))
+
+            if st.session_state.get("selected_order_detail_id"):
+                dc, dres = api_call("get", f"/api/orders/{st.session_state['selected_order_detail_id']}")
+                if dc == 200 and dres.get("order"):
+                    od = dres["order"]
+                    with st.expander(f"Order #{od['id']} Details & Status History", expanded=True):
+                        for item in od.get("items") or []:
+                            st.write(f"- {item.get('medicine_name')} x {item.get('quantity')} (₹{float(item.get('subtotal', 0)):.2f})")
+                        st.markdown("**Status Timeline:**")
+                        for h in od.get("status_history") or []:
+                            st.caption(f"{h.get('created_at')} — **{h.get('to_status')}** ({h.get('role')}): {h.get('notes', '')}")
+
+    st.markdown(
+        '<div style="text-align:center;font-size:11px;color:#475569;padding-top:2rem;">'
+        'MediApp India © 2026 — Powered by Extensive A-Z Medicine Database of India — AI Diagnostics and OCR Powered by Gemini 1.5'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Pharmacy Partner Portal (Mirror of PharmacyPortalView.tsx)
+# ---------------------------------------------------------------------------
+def render_pharmacy_portal():
+    user = st.session_state.get("user")
+    is_pharmacy = bool(user and (user.get("role") == "pharmacy" or user.get("active_role") == "pharmacy" or user.get("role") == "admin"))
+
+    h1, h2, h3 = st.columns([2, 7, 3])
+    if h1.button("<- All portals", key="pharm_back"):
+        st.session_state["portal"] = "landing"
+        st.rerun()
+    h2.markdown("### MediApp Pharmacy Partner")
+    if is_pharmacy and h3.button(f"Sign Out ({user.get('full_name')})", key="pharm_signout", use_container_width=True):
+        sign_out()
+
+    if not is_pharmacy:
+        if user:
+            st.error(f"Access Denied: Signed in as {user.get('email')} (role: {user.get('role')}). Sign out to log into a Pharmacy Partner desk.")
+            if st.button("Sign Out Current Account", key="pharm_wrong_role_logout"):
+                sign_out()
+            return
+
+        st.markdown('<div class="medi-card" style="max-width:520px;margin:2rem auto;">', unsafe_allow_html=True)
+        st.markdown("### Pharmacy Partner Login")
+        st.caption("Select your registered pharmacy and enter your store password. Google Sign-In is disabled for Pharmacy Partner accounts.")
+        pcode, pres = api_call("get", "/api/auth/pharmacies")
+        pharms = pres.get("pharmacies", []) if pcode == 200 else []
+        with st.form("pharmacy_login_form"):
+            if pharms:
+                selected_pid = st.selectbox(
+                    "Registered Pharmacy",
+                    options=[int(p["id"]) for p in pharms],
+                    format_func=lambda pid: next((f"{p['name']} — {p['city']}" for p in pharms if int(p["id"]) == pid), str(pid)),
+                )
+            else:
+                selected_pid = None
+                st.text_input("Pharmacy Email", key="pharm_fallback_email")
+            pwd = st.text_input("Pharmacy Password", type="password", placeholder="Enter store password")
+            if st.form_submit_button("Sign In to Pharmacy Desk", type="primary", use_container_width=True):
+                if selected_pid:
+                    lc, lres = api_call("post", "/api/auth/pharmacy-login", json_data={"pharmacy_id": selected_pid, "password": pwd})
+                else:
+                    lc, lres = api_call("post", "/api/auth/login", json_data={"email": st.session_state.get("pharm_fallback_email", ""), "password": pwd})
+                if lc == 200 and lres.get("token"):
+                    st.session_state["auth_token"] = lres["token"]
+                    st.session_state["user"] = lres["user"]
+                    st.rerun()
+                else:
+                    st.error(lres.get("error", "Invalid pharmacy credentials."))
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    realtime_event_poller()
+    render_notice_banners()
+
+    st.caption(f"{user.get('pharmacy_name') or 'Pharmacy Desk'} · {user.get('full_name')} · Live Sync: connected")
+    nav1, nav2, nav3 = st.columns([2, 2, 1])
+    if nav1.button("Orders", key="pharm_nav_orders", type="primary" if st.session_state["pharmacy_view"] == "Orders" else "secondary", use_container_width=True):
+        st.session_state["pharmacy_view"] = "Orders"
+        st.rerun()
+    if nav2.button("Inventory", key="pharm_nav_inv", type="primary" if st.session_state["pharmacy_view"] == "Inventory" else "secondary", use_container_width=True):
+        st.session_state["pharmacy_view"] = "Inventory"
+        st.rerun()
+    if nav3.button("Refresh", key="pharm_refresh", use_container_width=True):
+        st.rerun()
+
+    if st.session_state["pharmacy_view"] == "Orders":
+        oc, ores = api_call("get", "/api/pharmacy/orders")
+        orders = ores.get("orders", []) if oc == 200 else []
+        subtabs = st.tabs(["New Orders", "Current Orders", "Ready for Pickup", "Completed Orders", "Rejected / Cancelled"])
+
+        buckets = {
+            "New Orders": [o for o in orders if str(o.get("order_status", "")).upper() in ("PLACED", "PENDING_VERIFICATION", "PRESCRIPTION_VERIFIED")],
+            "Current Orders": [o for o in orders if str(o.get("order_status", "")).upper() in ("ACCEPTED", "PREPARING", "PACKED")],
+            "Ready for Pickup": [o for o in orders if str(o.get("order_status", "")).upper() in ("READY_FOR_PICKUP", "OUT_FOR_DELIVERY", "IN_TRANSIT")],
+            "Completed Orders": [o for o in orders if str(o.get("order_status", "")).upper() in ("PICKED_UP", "DELIVERED")],
+            "Rejected / Cancelled": [o for o in orders if str(o.get("order_status", "")).upper() in ("REJECTED", "CANCELLED")],
+        }
+
+        for tab_ui, (b_name, b_orders) in zip(subtabs, buckets.items()):
+            with tab_ui:
+                if not b_orders:
+                    st.info(f"No {b_name.lower()} at this time.")
+                for o in b_orders:
+                    oid = str(o["id"])
+                    status = str(o.get("order_status", "")).upper()
+                    items_txt = ", ".join(f"{it.get('medicine_name')} x{it.get('quantity')}" for it in (o.get("items") or []))
+                    render_html(
+                        f"""
+                        <div class="medi-card">
+                            <div style="display:flex;justify-content:space-between;align-items:center;">
+                                <div><b style="color:#ffffff;">#{html.escape(oid)}</b> · {html.escape(str(o.get("customer_name", "")))} ({html.escape(str(o.get("customer_phone", "")))})</div>
+                                <div>{status_badge(status)} <b style="color:#a5b4fc;margin-left:8px;">₹{float(o.get("total_amount", 0)):.2f}</b></div>
+                            </div>
+                            <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Address: {html.escape(str(o.get("delivery_address", "")))}</div>
+                            <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">Items: {html.escape(items_txt or "—")}</div>
+                        </div>
+                        """
+                    )
+                    act_cols = st.columns(4)
+                    if status in ("PLACED", "PENDING_VERIFICATION", "PRESCRIPTION_VERIFIED"):
+                        if act_cols[0].button("Accept", key=f"ph_acc_{oid}", type="primary"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/accept")
+                            st.rerun()
+                        if act_cols[1].button("Reject", key=f"ph_rej_{oid}"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/reject", json_data={"reason": "Unavailable at pharmacy"})
+                            st.rerun()
+                    elif status in ("ACCEPTED", "PREPARING"):
+                        if act_cols[0].button("Mark Packed", key=f"ph_pack_{oid}", type="primary"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/pack")
+                            st.rerun()
+                        if act_cols[1].button("Ready for Pickup", key=f"ph_rdy_{oid}"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/dispatch")
+                            st.rerun()
+                    elif status == "PACKED":
+                        if act_cols[0].button("Ready for Pickup", key=f"ph_disp_{oid}", type="primary"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/dispatch")
+                            st.rerun()
+                    elif status in ("READY_FOR_PICKUP", "OUT_FOR_DELIVERY", "IN_TRANSIT"):
+                        if act_cols[0].button("Confirm Physical Pickup", key=f"ph_pick_{oid}", type="primary"):
+                            api_call("post", f"/api/pharmacy/orders/{oid}/picked-up")
+                            st.rerun()
+    else:
+        iq = st.text_input("Search pharmacy inventory by brand, generic, or category...", key="pharm_inv_q")
+        ic, ires = api_call("get", "/api/pharmacy/inventory")
+        inv = ires.get("inventory", []) if ic == 200 else []
+        if iq.strip():
+            ql = iq.strip().lower()
+            inv = [it for it in inv if ql in str(it.get("name", "")).lower() or ql in str(it.get("generic_name", "")).lower() or ql in str(it.get("category", "")).lower()]
+        for it in inv[:40]:
+            mid = int(it["medicine_id"])
+            qty = int(it.get("stock_quantity") or 0)
+            c1, c2, c3, c4 = st.columns([4, 2, 1, 1])
+            c1.markdown(f"**{it.get('name')}** · <span style='color:#94a3b8;font-size:12px;'>{it.get('generic_name', '')}</span>", unsafe_allow_html=True)
+            c2.write(f"₹{float(it.get('unit_price') or 0):.2f} · Stock: **{qty}**")
+            if c3.button("+10", key=f"inv_inc_{mid}"):
+                api_call("put", f"/api/pharmacy/inventory/{mid}", json_data={"stock_quantity": qty + 10})
+                st.rerun()
+            if c4.button("-1", key=f"inv_dec_{mid}"):
+                api_call("put", f"/api/pharmacy/inventory/{mid}", json_data={"stock_quantity": max(0, qty - 1)})
+                st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# 7. Delivery Partner Portal (Mirror of DeliveryPortalView.tsx)
+# ---------------------------------------------------------------------------
+def render_delivery_portal():
+    user = st.session_state.get("user")
+    is_delivery = bool(user and (user.get("role") == "delivery" or user.get("active_role") == "delivery" or user.get("role") == "admin"))
+
+    h1, h2, h3 = st.columns([2, 7, 3])
+    if h1.button("<- All portals", key="deliv_back"):
+        st.session_state["portal"] = "landing"
+        st.rerun()
+    h2.markdown("### MediApp Delivery Partner")
+    if is_delivery and h3.button(f"Sign Out ({user.get('full_name')})", key="deliv_signout", use_container_width=True):
+        sign_out()
+
+    if not is_delivery:
+        if user:
+            st.error(f"Access Denied for Current Account: Signed in as {user.get('email')} (role: {user.get('role')}). Only Admin-approved delivery partner accounts may access delivery operations.")
+            if st.button(f"Sign out of {user.get('email')}", key="deliv_wrong_role_logout"):
+                sign_out()
+            return
+
+        st.markdown('<div class="medi-card" style="max-width:480px;margin:2rem auto;">', unsafe_allow_html=True)
+        st.markdown("### Delivery Partner Sign-In")
+        st.caption("Sign in with the username/email and password assigned by the MediApp Administrator. Only Admin-approved delivery partners can accept and fulfill orders.")
+        with st.form("delivery_login_form"):
+            email = st.text_input("Delivery Username or Email", placeholder="delivery@mediapp.local")
+            pwd = st.text_input("Password", type="password", placeholder="Enter assigned password")
+            if st.form_submit_button("Sign In to Delivery Portal", type="primary", use_container_width=True):
+                lc, lres = api_call("post", "/api/auth/login", json_data={"email": email.strip(), "password": pwd})
+                if lc == 200 and lres.get("token"):
+                    st.session_state["auth_token"] = lres["token"]
+                    st.session_state["user"] = lres["user"]
+                    st.rerun()
+                else:
+                    st.error(lres.get("error", "Invalid delivery credentials or account pending Admin approval."))
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    realtime_event_poller()
+    render_notice_banners()
+
+    st.caption(f"{user.get('full_name')} · Live Sync: Connected")
+    dc, dres = api_call("get", "/api/delivery/dashboard")
+    data = dres if dc == 200 else {}
+    available = data.get("available_orders") or []
+    active = data.get("active_orders") or []
+    completed = data.get("completed_deliveries") or []
+    rejected = data.get("rejected_orders") or []
+    earnings = data.get("earnings") or {}
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    kpis = [
+        (k1, "AVAILABLE RUNS", str(len(available)), "#22d3ee"),
+        (k2, "ACTIVE DELIVERIES", str(len(active)), "#fbbf24"),
+        (k3, "COMPLETED", str(len(completed)), "#34d399"),
+        (k4, "TODAY EARNINGS", f"₹{float(earnings.get('today') or 0):.2f}", "#34d399"),
+        (k5, "TOTAL EARNINGS", f"₹{float(earnings.get('total_earnings') or 0):.2f}", "#ffffff"),
+    ]
+    for col, lbl, val, clr in kpis:
+        col.markdown(
+            f'<div class="medi-kpi"><div class="medi-kpi-label">{lbl}</div>'
+            f'<div class="medi-kpi-value" style="color:{clr};">{val}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    dtabs = st.tabs([
+        f"Available Orders ({len(available)})",
+        f"Active Deliveries ({len(active)})",
+        f"Completed Deliveries ({len(completed)})",
+        f"Rejected Orders ({len(rejected)})",
+        "Earnings & Payouts",
+    ])
+
+    with dtabs[0]:
+        if not available:
+            st.info("No Ready for Pickup orders available right now.")
+        for o in available:
+            oid = str(o["id"])
+            render_html(
+                f"""
+                <div class="medi-card">
+                    <div style="display:flex;justify-content:space-between;">
+                        <b style="color:#ffffff;">#{html.escape(oid)} · {html.escape(str(o.get("pharmacy_name", "")))}</b>
+                        <span class="badge badge-emerald">Payout: ₹{float(o.get("delivery_payout") or earnings.get("payout_rate") or 75):.2f}</span>
+                    </div>
+                    <div style="font-size:12px;color:#94a3b8;margin-top:4px;">Pickup: {html.escape(str(o.get("pharmacy_address", "")))} -> Drop: {html.escape(str(o.get("delivery_address", "")))}</div>
                 </div>
-              ` : ''}
-            </div>
+                """
+            )
+            ac1, ac2 = st.columns(2)
+            if ac1.button("Accept Delivery", key=f"del_acc_{oid}", type="primary"):
+                rc, rres = api_call("post", f"/api/delivery/orders/{oid}/accept")
+                if rc == 200:
+                    st.session_state["live_notice"] = f"Accepted #{oid}. Status is now Out for Delivery."
+                    st.rerun()
+                else:
+                    st.error(rres.get("error", "Order already claimed."))
+            if ac2.button("Reject", key=f"del_rej_{oid}"):
+                api_call("post", f"/api/delivery/orders/{oid}/reject", json_data={"reason": "Declined by delivery partner"})
+                st.rerun()
 
-            <div class="p-3 rounded-xl bg-rose-950/20 border border-rose-500/20 text-rose-200">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-rose-400 block mb-0.5">4. Acute Red Flags &amp; Warning Signs</span>
-              <ul class="list-disc pl-4 space-y-0.5 text-[11px]">${redFlagList}</ul>
-            </div>
+    with dtabs[1]:
+        if not active:
+            st.info("No active deliveries assigned.")
+        for o in active:
+            oid = str(o["id"])
+            st.markdown(
+                f'<div class="medi-card"><b>#{html.escape(oid)}</b> · {status_badge(str(o.get("order_status", "")))} · Drop: {html.escape(str(o.get("delivery_address", "")))}</div>',
+                unsafe_allow_html=True,
+            )
+            proof = st.text_input("Proof / Delivery Note (no OTP required)", key=f"proof_{oid}", placeholder="Handed to customer at door")
+            bc1, bc2 = st.columns(2)
+            if bc1.button("Mark In Transit", key=f"del_trans_{oid}"):
+                api_call("post", f"/api/delivery/orders/{oid}/in-transit")
+                st.rerun()
+            if bc2.button("Complete Delivery", key=f"del_comp_{oid}", type="primary"):
+                cc, cres = api_call("post", f"/api/delivery/orders/{oid}/complete", json_data={"proof_of_delivery": proof or "Delivered to customer (no OTP required)"})
+                if cc == 200:
+                    st.session_state["live_notice"] = f"Order #{oid} marked Delivered! Payout recorded."
+                    st.rerun()
+                else:
+                    st.error(cres.get("error", "Unable to complete delivery."))
 
-            <div class="p-3 rounded-xl bg-amber-950/20 border border-amber-500/20 text-amber-200">
-              <span class="text-[10px] font-bold uppercase tracking-wider text-amber-400 block mb-0.5">5. Physician Referral Criteria</span>
-              <p class="text-[11px]">${escHtml(data.referral)}</p>
-            </div>
-          </div>
-        </div>
-      `;
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
+    with dtabs[2]:
+        if not completed:
+            st.info("No completed deliveries yet.")
+        for o in completed:
+            st.markdown(
+                f'<div class="medi-card"><b>#{html.escape(str(o.get("id")))}</b> · {html.escape(str(o.get("pharmacy_name", "")))} · <span class="badge badge-emerald">₹{float(o.get("payout_amount") or 0):.2f}</span></div>',
+                unsafe_allow_html=True,
+            )
 
-    // 7. Pharmacy Portal (Real Orders & Inventory Stepper)
-    function setPharmacyStep(stepNum) {
-      currentStep = stepNum;
-      const stepNames = ["1. Accepted", "2. Packing", "3. Ready for pickup", "4. Picked up"];
-      for (let i = 1; i <= 4; i++) {
-        const el = document.getElementById("step-" + i);
-        if (!el) continue;
-        if (i < currentStep) {
-          el.className = "p-2.5 rounded-xl border border-purple-500/40 bg-purple-950/20 text-purple-300 cursor-pointer transition-all hover:border-purple-400";
-        } else if (i === currentStep) {
-          el.className = "p-2.5 rounded-xl border border-cyan-500 bg-cyan-950/30 text-cyan-300 font-bold ring-2 ring-cyan-500/20 cursor-pointer transition-all hover:border-cyan-400";
-        } else {
-          el.className = "p-2.5 rounded-xl border border-slate-800 bg-slate-900/40 text-slate-500 cursor-pointer transition-all hover:border-slate-700";
-        }
-      }
-      const badge = document.getElementById("pharm-order-status-badge");
-      if (badge) badge.innerText = stepNames[currentStep - 1];
-      showToast(`Order status updated to: ${stepNames[currentStep - 1]}`, true);
-    }
+    with dtabs[3]:
+        if not rejected:
+            st.info("No rejected deliveries.")
+        for o in rejected:
+            st.markdown(f'<div class="medi-card"><b>#{html.escape(str(o.get("id")))}</b> · {html.escape(str(o.get("reason", "Declined")))}</div>', unsafe_allow_html=True)
 
-    function toggleStockAvailability(itemId) {
-      const med = MEDICINES.find(m => m.id === itemId);
-      if (!med) return;
-      med.stock_units = (med.stock_units && med.stock_units > 0) ? 0 : 30;
-      renderPharmacyInventory(document.getElementById("pharm-inv-search")?.value || "");
-      showToast(`${med.name} is now ${med.stock_units > 0 ? 'In Stock (30 units)' : 'Out of Stock'}.`, true);
-    }
+    with dtabs[4]:
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric("Today", f"₹{float(earnings.get('today') or 0):.2f}")
+        e2.metric("This Week", f"₹{float(earnings.get('week') or 0):.2f}")
+        e3.metric("This Month", f"₹{float(earnings.get('month') or 0):.2f}")
+        e4.metric("Pending Payout", f"₹{float(earnings.get('pending_payout') or 0):.2f}")
+        for h in earnings.get("history") or []:
+            st.write(f"Order #{h.get('order_id')} — ₹{float(h.get('amount') or 0):.2f} ({h.get('payout_status')})")
 
-    function updateInventoryStock(itemId, delta) {
-      const med = MEDICINES.find(m => m.id === itemId);
-      if (!med) return;
-      med.stock_units = Math.max(0, (med.stock_units || 0) + delta);
-      renderPharmacyInventory(document.getElementById("pharm-inv-search")?.value || "");
-      showToast(`Updated ${med.name} stock to ${med.stock_units} units.`, true);
-    }
 
-    function advancePharmacyStep() {
-      currentStep = (currentStep % 4) + 1;
-      setPharmacyStep(currentStep);
-    }
+# ---------------------------------------------------------------------------
+# 8. Admin Portal (Mirror of AdminPortalView.tsx)
+# ---------------------------------------------------------------------------
+def render_admin_portal():
+    user = st.session_state.get("user")
+    is_admin = bool(user and user.get("role") == "admin")
 
-    function renderPharmacyInventory(query = "") {
-      const tbody = document.getElementById("pharmacy-inventory-body");
-      if (!tbody) return;
-      const q = (query || "").toLowerCase().trim();
-      const rows = (q
-        ? MEDICINES.filter(m => m.name.toLowerCase().includes(q) || (m.generic_name && m.generic_name.toLowerCase().includes(q)))
-        : MEDICINES
-      ).slice(0, 15);
+    h1, h2, h3 = st.columns([2, 7, 3])
+    if h1.button("<- All portals", key="adm_back"):
+        st.session_state["portal"] = "landing"
+        st.rerun()
+    h2.markdown("### MediApp Command Center")
+    if is_admin and h3.button(f"Sign Out ({user.get('email')})", key="adm_signout", use_container_width=True):
+        sign_out()
 
-      tbody.innerHTML = rows.map(item => {
-        const stock = item.stock_units ?? 25;
-        const price = parseFloat(item.unit_price || item.mrp || 0);
-        return `
-          <tr class="hover:bg-slate-900/40 transition-colors">
-            <td class="p-3.5">
-              <span class="font-bold text-white block">${escHtml(item.name)}</span>
-              <span class="text-[10px] text-slate-400 font-mono">${escHtml((item.generic_name || '').split('|')[0])}</span>
-            </td>
-            <td class="p-3.5 text-slate-400">${escHtml(item.category)}</td>
-            <td class="p-3.5 font-mono text-white">₹${price.toFixed(2)}</td>
-            <td class="p-3.5">
-              <div class="flex items-center gap-2">
-                <button onclick="updateInventoryStock(${item.id}, -1)" class="w-5 h-5 rounded bg-slate-800 text-slate-300 font-bold hover:bg-slate-700 flex items-center justify-center cursor-pointer">-</button>
-                <span class="font-mono text-white font-bold">${stock}</span>
-                <button onclick="updateInventoryStock(${item.id}, 1)" class="w-5 h-5 rounded bg-slate-800 text-slate-300 font-bold hover:bg-slate-700 flex items-center justify-center cursor-pointer">+</button>
-              </div>
-            </td>
-            <td class="p-3.5 text-right">
-              <button onclick="toggleStockAvailability(${item.id})" title="Click to toggle availability" class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase cursor-pointer transition-all ${stock > 0 ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 hover:bg-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20 hover:bg-rose-500/20'}">
-                ${stock > 0 ? 'In Stock' : 'Out of Stock'}
-              </button>
-            </td>
-          </tr>
-        `;
-      }).join("");
-    }
+    if not is_admin:
+        if user:
+            st.error(f"ACCESS RESTRICTED (403 FORBIDDEN): Signed in as {user.get('email')} (role: {user.get('role')}).")
+            if st.button("Sign Out & Return to Admin Login", key="adm_wrong_role_logout"):
+                sign_out()
+            return
 
-    function renderPharmacyView() {
-      const primaryPharm = PHARMACIES[0] || { name: "Apollo Pharmacy - Indiranagar", city: "Bengaluru" };
-      const branchEl = document.getElementById("pharmacy-active-branch");
-      if (branchEl) branchEl.innerText = `${primaryPharm.name} · ${primaryPharm.city}`;
+        st.markdown('<div class="medi-card" style="max-width:460px;margin:2rem auto;">', unsafe_allow_html=True)
+        st.markdown("### Administrator Sign-In")
+        st.caption("Protected single-administrator access. Google login and public registration are disabled.")
+        with st.form("admin_login_form"):
+            uname = st.text_input("Administrator Username or Email", placeholder="admin or admin@mediapp.local")
+            pwd = st.text_input("Password", type="password", placeholder="Enter Admin password")
+            if st.form_submit_button("Sign In as Administrator", type="primary", use_container_width=True):
+                lc, lres = api_call("post", "/api/auth/login", json_data={"email": uname.strip(), "password": pwd})
+                if lc == 200 and lres.get("token") and (lres.get("user") or {}).get("role") == "admin":
+                    st.session_state["auth_token"] = lres["token"]
+                    st.session_state["user"] = lres["user"]
+                    st.rerun()
+                else:
+                    st.error(lres.get("error", "Invalid administrator credentials."))
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
 
-      const kpiOrders = document.getElementById("pharm-kpi-orders");
-      const kpiStock = document.getElementById("pharm-stock-count");
-      const kpiPending = document.getElementById("pharm-kpi-pending");
-      const kpiRev = document.getElementById("pharm-kpi-revenue");
-      const activeOrders = ORDERS.filter(o => o.order_status !== "DELIVERED" && o.order_status !== "CANCELLED");
-      const fulfilledRev = ORDERS.filter(o => o.order_status !== "CANCELLED").reduce((acc, o) => acc + parseFloat(o.total_amount || 0), 0);
+    realtime_event_poller()
+    render_notice_banners()
 
-      if (kpiOrders) kpiOrders.innerText = ORDERS.length;
-      if (kpiStock) kpiStock.innerText = MEDICINES.length;
-      if (kpiPending) kpiPending.innerText = activeOrders.length;
-      if (kpiRev) kpiRev.innerText = "₹" + fulfilledRev.toFixed(0);
+    tc1, tc2 = st.columns([7, 3])
+    tc1.caption(f"{user.get('email')} · Live Sync: connected")
+    tf = tc2.selectbox("Timeframe", ["all", "today", "week", "month"], format_func=lambda x: {"all": "All Time", "today": "Last 24 Hours", "week": "Last 7 Days", "month": "Last 30 Days"}[x], label_visibility="collapsed")
 
-      const lead = activeOrders[0] || ORDERS[0];
-      if (lead) {
-        const oid = document.getElementById("pharm-active-order-id");
-        const ometa = document.getElementById("pharm-active-order-meta");
-        if (oid) oid.innerText = "#" + lead.id;
-        if (ometa) ometa.innerText = `Total ₹${parseFloat(lead.total_amount || 0).toFixed(2)} · ${lead.pharmacy_name || primaryPharm.name}`;
-      }
-      renderPharmacyInventory(document.getElementById("pharm-inv-search")?.value || "");
-    }
+    ac, ares = api_call("get", "/api/admin/analytics", params={"timeframe": tf})
+    metrics = ares.get("metrics", {}) if ac == 200 else {}
+    pharm_perf = ares.get("pharmacy_performance", []) if ac == 200 else []
+    oc, ores = api_call("get", "/api/admin/orders")
+    orders = ores.get("orders", []) if oc == 200 else []
+    pc, pres = api_call("get", "/api/admin/pharmacies")
+    pharmacies = pres.get("pharmacies", []) if pc == 200 else []
+    dc, dres = api_call("get", "/api/admin/delivery-partners")
+    delivery_partners = dres.get("delivery_partners", []) if dc == 200 else []
+    auc, aures = api_call("get", "/api/admin/audit-logs")
+    audit_logs = aures.get("audit_logs", []) if auc == 200 else []
 
-    // 8. Admin Portal (Real Pharmacies & Order Moderation)
-    function openAddPharmacyModal() {
-      document.getElementById("modal-add-pharmacy").classList.remove("hidden");
-      document.getElementById("input-new-pharm-name").value = "";
-      document.getElementById("input-new-pharm-location").value = "";
-      document.getElementById("input-new-pharm-license").value = "";
-      document.getElementById("input-new-pharm-name").focus();
-    }
+    atabs = st.tabs([
+        "Analytics Dashboard",
+        f"Order Management ({len(orders)})",
+        f"Pharmacies ({len(pharmacies)})",
+        f"Delivery Partners ({len(delivery_partners)})",
+        f"Audit Logs ({len(audit_logs)})",
+    ])
 
-    function closeAddPharmacyModal() {
-      document.getElementById("modal-add-pharmacy").classList.add("hidden");
-    }
+    # 1. Analytics
+    with atabs[0]:
+        st.markdown("**ORDER STATISTICS**")
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
+        m1.metric("Total Orders", metrics.get("total_orders", 0))
+        m2.metric("New", metrics.get("new_orders", 0))
+        m3.metric("Current/Active", metrics.get("current_orders", 0))
+        m4.metric("Completed", metrics.get("completed_orders", 0))
+        m5.metric("Cancelled", metrics.get("cancelled_orders", 0))
+        m6.metric("Rejected/Failed", metrics.get("rejected_orders", 0))
 
-    function submitNewPharmacy() {
-      const name = document.getElementById("input-new-pharm-name").value.trim();
-      const loc = document.getElementById("input-new-pharm-location").value.trim() || "Bengaluru";
-      const lic = document.getElementById("input-new-pharm-license").value.trim() || "DL-KA-2024-8192";
-      if (!name) {
-        showToast("Please enter a pharmacy name.", false);
-        return;
-      }
-      const newId = PHARMACIES.length + 1;
-      PHARMACIES.unshift({
-        id: newId,
-        name: name,
-        city: loc,
-        license_number: lic,
-        rating: "4.9",
-        status: "approved"
-      });
-      closeAddPharmacyModal();
-      renderAdminView();
-      renderPharmacyView();
-      showToast(`Registered ${name} to clinical network!`, true);
-    }
+        st.markdown("**REVENUE & FINANCIAL BREAKDOWN**")
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Gross Order Value", f"₹{float(metrics.get('gross_revenue') or 0):.2f}")
+        r2.metric("Net Pharmacy Sales", f"₹{float(metrics.get('net_pharmacy_sales') or 0):.2f}")
+        r3.metric("Platform Revenue", f"₹{float(metrics.get('platform_revenue') or 0):.2f}")
+        r4.metric("Delivery Payouts", f"₹{float(metrics.get('delivery_payouts') or 0):.2f}")
 
-    function removePharmacy(pharmId) {
-      PHARMACIES = PHARMACIES.filter(p => p.id !== pharmId);
-      renderAdminView();
-      showToast("Pharmacy removed from network.", true);
-    }
+        st.markdown("**PHARMACY-WISE ORDERS & SALES**")
+        if pharm_perf:
+            st.dataframe(pharm_perf, use_container_width=True)
 
-    function togglePharmacyStatus(pharmId) {
-      const p = PHARMACIES.find(x => x.id === pharmId);
-      if (!p) return;
-      p.status = p.status === "approved" ? "suspended" : "approved";
-      renderAdminView();
-      showToast(`${p.name} status updated to ${p.status}.`, true);
-    }
+    # 2. Order Management
+    with atabs[1]:
+        for o in orders[:40]:
+            oid = str(o["id"])
+            c1, c2, c3 = st.columns([4, 2, 1])
+            c1.markdown(f"**#{oid}** · {o.get('customer_name')} -> {o.get('pharmacy_name')}")
+            c2.markdown(f"{status_badge(str(o.get('order_status', '')))} · ₹{float(o.get('total_amount') or 0):.2f}", unsafe_allow_html=True)
+            if c3.button("View", key=f"adm_view_{oid}"):
+                st.session_state["admin_selected_order_id"] = oid
 
-    function cancelAdminOrder(orderId) {
-      const o = ORDERS.find(x => x.id === orderId);
-      if (!o) return;
-      o.order_status = "CANCELLED";
-      renderAdminView();
-      renderPharmacyView();
-      renderDeliveryView();
-      showToast(`Order #${orderId} cancelled by Admin.`, false);
-    }
+        if st.session_state.get("admin_selected_order_id"):
+            soid = st.session_state["admin_selected_order_id"]
+            sc, sres = api_call("get", f"/api/admin/orders/{soid}")
+            if sc == 200 and sres.get("order"):
+                so = sres["order"]
+                with st.expander(f"Inspect Order #{soid} & Controlled Intervention", expanded=True):
+                    for h in so.get("status_history") or []:
+                        st.caption(f"{h.get('to_status')} ({h.get('role')}) — {h.get('notes', '')}")
+                    target = st.selectbox("Intervention Target", ["ACCEPTED", "PREPARING", "READY_FOR_PICKUP", "CANCELLED"], key="adm_int_target")
+                    reason = st.text_input("Audit Reason", key="adm_int_reason")
+                    if st.button("Apply Transition & Log Audit", key="adm_int_btn", type="primary"):
+                        ic, ires = api_call("post", f"/api/admin/orders/{soid}/intervene", json_data={"status": target, "reason": reason or "Admin operational intervention"})
+                        if ic == 200:
+                            st.success(ires.get("message", "Updated."))
+                            st.rerun()
+                        else:
+                            st.error(ires.get("error", "Intervention rejected."))
 
-    function renderAdminView() {
-      const kpiOrders = document.getElementById("admin-kpi-orders");
-      const kpiPharms = document.getElementById("admin-kpi-pharmacies");
-      const kpiSkus = document.getElementById("admin-kpi-skus");
-      if (kpiOrders) kpiOrders.innerText = ORDERS.length;
-      if (kpiPharms) kpiPharms.innerText = PHARMACIES.filter(p => p.status === "approved").length;
-      if (kpiSkus) kpiSkus.innerText = MEDICINES.length;
+    # 3. Pharmacies
+    with atabs[2]:
+        if st.button("+ Register New Pharmacy", key="btn_toggle_add_pharm", type="primary"):
+            st.session_state["admin_show_add_pharmacy"] = not st.session_state["admin_show_add_pharmacy"]
+        if st.session_state["admin_show_add_pharmacy"]:
+            with st.form("admin_create_pharm_form"):
+                pn = st.text_input("Pharmacy Name")
+                pe = st.text_input("Login Email")
+                pa = st.text_input("Address")
+                pp = st.text_input("Phone")
+                pl = st.text_input("License Number")
+                ppw = st.text_input("Initial Password", type="password")
+                if st.form_submit_button("Create Pharmacy Account", type="primary"):
+                    rc, rres = api_call("post", "/api/admin/pharmacies", json_data={"name": pn, "email": pe, "address": pa, "city": "Bengaluru", "pincode": "560001", "phone": pp, "license_number": pl, "password": ppw})
+                    if rc in (200, 201):
+                        st.session_state["admin_show_add_pharmacy"] = False
+                        st.rerun()
+                    else:
+                        st.error(rres.get("error", "Failed to create pharmacy."))
 
-      const tbody = document.getElementById("admin-pharmacies-body");
-      if (tbody) {
-        tbody.innerHTML = PHARMACIES.map(p => {
-          const active = (p.status || "approved") === "approved";
-          return `
-            <tr class="hover:bg-slate-900/40 transition-colors">
-              <td class="p-3 font-semibold text-white">${escHtml(p.name)}</td>
-              <td class="p-3 font-mono text-slate-400 text-[11px]">${escHtml(p.license_number || 'DL-KA-2023-0941')}</td>
-              <td class="p-3 text-slate-400">${escHtml(p.city || 'Bengaluru')}</td>
-              <td class="p-3 font-mono text-amber-400 font-semibold">${escHtml(p.rating || '4.8')} / 5.0</td>
-              <td class="p-3 text-right space-x-1.5">
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${active ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}">
-                  ${active ? 'Approved' : 'Suspended'}
-                </span>
-                <button onclick="togglePharmacyStatus(${p.id})" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] text-slate-300 cursor-pointer">
-                  ${active ? 'Suspend' : 'Approve'}
-                </button>
-                <button onclick="removePharmacy(${p.id})" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-rose-950 text-[10px] text-slate-400 hover:text-rose-400 cursor-pointer">
-                  Remove
-                </button>
-              </td>
-            </tr>
-          `;
-        }).join("");
-      }
+        for p in pharmacies:
+            pid = int(p["id"])
+            c1, c2, c3, c4 = st.columns([4, 2, 1, 1])
+            c1.markdown(f"**{p.get('name')}** ({p.get('login_email') or p.get('email')})")
+            c2.markdown(f"{status_badge(str(p.get('status', '')))} · Sales: ₹{float(p.get('total_sales') or 0):.2f}", unsafe_allow_html=True)
+            lbl = "Deactivate" if p.get("status") == "approved" else "Activate"
+            if c3.button(lbl, key=f"adm_ph_tog_{pid}"):
+                api_call("put", f"/api/admin/pharmacies/{pid}/status", json_data={"status": "suspended" if p.get("status") == "approved" else "approved"})
+                st.rerun()
+            if c4.button("Reset PW", key=f"adm_ph_pw_{pid}"):
+                st.session_state["admin_reset_pharmacy_target"] = {"id": pid, "name": p.get("name")}
 
-      const oBody = document.getElementById("admin-orders-body");
-      if (oBody) {
-        oBody.innerHTML = ORDERS.slice(0, 10).map(o => `
-          <tr class="hover:bg-slate-900/40 transition-colors">
-            <td class="p-3 font-mono font-bold text-white">#${escHtml(o.id)}</td>
-            <td class="p-3 text-slate-300">${escHtml(o.pharmacy_name || 'Partner Pharmacy')}</td>
-            <td class="p-3 font-mono text-cyan-400">₹${parseFloat(o.total_amount || 0).toFixed(2)}</td>
-            <td class="p-3">
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                o.order_status === 'DELIVERED' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' :
-                o.order_status === 'CANCELLED' ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20' :
-                'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-              }">${escHtml(o.order_status)}</span>
-            </td>
-            <td class="p-3 text-right">
-              ${o.order_status !== 'CANCELLED' && o.order_status !== 'DELIVERED'
-                ? `<button onclick="cancelAdminOrder('${escHtml(o.id)}')" class="px-2 py-0.5 rounded bg-rose-950/60 hover:bg-rose-900 text-rose-300 text-[10px] font-semibold cursor-pointer">Cancel Order</button>`
-                : `<span class="text-[10px] text-slate-500">Closed</span>`}
-            </td>
-          </tr>
-        `).join("");
-      }
-    }
+        if st.session_state.get("admin_reset_pharmacy_target"):
+            tgt = st.session_state["admin_reset_pharmacy_target"]
+            with st.form("adm_reset_ph_pw_form"):
+                npw = st.text_input(f"New password for {tgt['name']}", type="password")
+                if st.form_submit_button("Save Pharmacy Password", type="primary"):
+                    rc, rres = api_call("post", f"/api/admin/pharmacies/{tgt['id']}/reset-password", json_data={"password": npw})
+                    if rc == 200:
+                        st.session_state["admin_reset_pharmacy_target"] = None
+                        st.rerun()
+                    else:
+                        st.error(rres.get("error", "Failed to reset password."))
 
-    // 9. Delivery Portal & OTP Verification
-    function acceptDeliveryRun(orderId) {
-      const o = ORDERS.find(x => x.id === orderId);
-      if (!o) return;
-      o.order_status = "IN_TRANSIT";
-      renderDeliveryView();
-      renderPharmacyView();
-      renderAdminView();
-      showToast(`Accepted Dispatch #${orderId}. Cold-chain transit active.`, true);
-    }
+    # 4. Delivery Partners
+    with atabs[3]:
+        pr1, pr2 = st.columns([3, 1])
+        new_rate = pr1.number_input("Configurable Delivery Payout Rate (₹)", min_value=0.0, value=float(metrics.get("delivery_payout_rate") or 75.0), step=5.0)
+        if pr2.button("Update Rate", key="adm_update_rate", use_container_width=True):
+            api_call("put", "/api/admin/settings/payout-rate", json_data={"payout_rate": new_rate})
+            st.rerun()
 
-    function renderDeliveryWeeklyBars() {
-      const container = document.getElementById("delivery-weekly-bars");
-      if (!container) return;
-      const days = [
-        { name: "Mon", amount: 150, height: "45%" },
-        { name: "Tue", amount: 225, height: "65%" },
-        { name: "Wed", amount: 75, height: "25%" },
-        { name: "Thu", amount: 300, height: "85%" },
-        { name: "Fri", amount: 225, height: "65%" },
-        { name: "Sat", amount: 375, height: "100%" },
-        { name: "Sun", amount: 150, height: "45%" }
-      ];
-      container.innerHTML = days.map(d => `
-        <div class="flex flex-col items-center justify-end h-full gap-1">
-          <span class="text-[9px] font-mono text-cyan-400 font-bold">₹${d.amount}</span>
-          <div class="w-full bg-slate-800 rounded-lg overflow-hidden flex items-end h-16">
-            <div class="w-full bg-gradient-to-t from-cyan-500 to-indigo-500 rounded-lg transition-all" style="height: ${d.height}"></div>
-          </div>
-          <span class="text-[10px] text-slate-400 font-semibold">${d.name}</span>
-        </div>
-      `).join("");
-    }
+        if st.button("+ Register Delivery Partner", key="btn_toggle_add_deliv", type="primary"):
+            st.session_state["admin_show_add_delivery"] = not st.session_state["admin_show_add_delivery"]
+        if st.session_state["admin_show_add_delivery"]:
+            with st.form("admin_create_deliv_form"):
+                df_name = st.text_input("Full Name")
+                df_email = st.text_input("Login Email / Username")
+                df_phone = st.text_input("Phone")
+                df_vtype = st.selectbox("Vehicle Type", ["Two-Wheeler", "EV Scooter", "Bicycle", "Van"])
+                df_vnum = st.text_input("Vehicle Number")
+                df_dl = st.text_input("Driving License Number")
+                df_pw = st.text_input("Initial Password (min 6 chars)", type="password")
+                df_stat = st.selectbox("Initial Status", ["approved", "pending"])
+                if st.form_submit_button("Create Delivery Partner", type="primary"):
+                    rc, rres = api_call(
+                        "post",
+                        "/api/admin/delivery-partners",
+                        json_data={
+                            "full_name": df_name,
+                            "email": df_email,
+                            "phone": df_phone,
+                            "vehicle_type": df_vtype,
+                            "vehicle_number": df_vnum,
+                            "driving_license": df_dl,
+                            "password": df_pw,
+                            "status": df_stat,
+                        },
+                    )
+                    if rc in (200, 201):
+                        st.session_state["admin_show_add_delivery"] = False
+                        st.rerun()
+                    else:
+                        st.error(rres.get("error", "Failed to register delivery partner."))
 
-    function renderDeliveryView() {
-      const deliveredCount = ORDERS.filter(o => o.order_status === "DELIVERED").length;
-      const runsEl = document.getElementById("deliv-kpi-runs");
-      const todayEl = document.getElementById("deliv-kpi-today");
-      const earnEl = document.getElementById("deliv-kpi-earnings");
-      if (runsEl) runsEl.innerText = deliveredCount;
-      if (todayEl) todayEl.innerText = "₹" + (deliveredCount * 75);
-      if (earnEl) earnEl.innerText = "₹" + (deliveredCount * 75);
+        for dp in delivery_partners:
+            uid = int(dp["user_id"])
+            c1, c2, c3, c4 = st.columns([4, 2, 1, 1])
+            c1.markdown(
+                f"**{dp.get('full_name')}** ({dp.get('email')})  \n"
+                f"<span style='font-size:11px;color:#94a3b8;'>{dp.get('vehicle_type', 'Two-Wheeler')} {dp.get('vehicle_number', '')} · DL: {dp.get('driving_license', '—')}</span>",
+                unsafe_allow_html=True,
+            )
+            c2.markdown(f"{status_badge(str(dp.get('status', '')))} · ₹{float(dp.get('total_earnings') or 0):.2f}", unsafe_allow_html=True)
+            lbl = "Suspend" if dp.get("status") == "approved" else "Approve"
+            if c3.button(lbl, key=f"adm_dp_tog_{uid}"):
+                api_call("put", f"/api/admin/delivery-partners/{uid}/status", json_data={"status": "suspended" if dp.get("status") == "approved" else "approved"})
+                st.rerun()
+            if c4.button("Reset PW", key=f"adm_dp_pw_{uid}"):
+                st.session_state["admin_reset_delivery_target"] = {"id": uid, "name": dp.get("full_name")}
 
-      renderDeliveryWeeklyBars();
+        if st.session_state.get("admin_reset_delivery_target"):
+            tgt = st.session_state["admin_reset_delivery_target"]
+            with st.form("adm_reset_dp_pw_form"):
+                npw = st.text_input(f"New password for {tgt['name']}", type="password")
+                if st.form_submit_button("Save Delivery Password", type="primary"):
+                    rc, rres = api_call("post", f"/api/admin/delivery-partners/{tgt['id']}/reset-password", json_data={"password": npw})
+                    if rc == 200:
+                        st.session_state["admin_reset_delivery_target"] = None
+                        st.rerun()
+                    else:
+                        st.error(rres.get("error", "Failed to reset password."))
 
-      const listEl = document.getElementById("delivery-dispatch-list");
-      if (!listEl) return;
-      const queue = ORDERS.filter(o => o.order_status !== "CANCELLED").slice(0, 4);
-      if (queue.length === 0) {
-        listEl.innerHTML = `<div class="p-8 text-center text-slate-500 text-xs">No active dispatches in queue.</div>`;
-        return;
-      }
-      listEl.innerHTML = queue.map(o => {
-        const isDone = o.order_status === "DELIVERED";
-        return `
-          <div class="bg-[#0b1220] border border-slate-800/80 rounded-2xl p-5 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
-              <div class="flex items-center gap-2">
-                <span class="font-mono text-xs font-bold text-white">DISPATCH #${escHtml(o.id)}</span>
-                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-cyan-500/10 text-cyan-400 border border-cyan-500/30">
-                  4.2°C Nominal (2°C - 8°C Monitored)
-                </span>
-              </div>
-              <span class="text-xs text-amber-400 font-bold">Order Value: ₹${parseFloat(o.total_amount || 0).toFixed(2)} · Payout ₹75.00</span>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div class="p-3 rounded-xl bg-slate-900/60 border border-slate-800">
-                <span class="text-slate-400 block text-[10px] uppercase font-bold mb-1">Pickup Dispensary</span>
-                <span class="font-semibold text-white">${escHtml(o.pharmacy_name || 'Apollo Pharmacy - Indiranagar')}</span>
-                <span class="text-slate-400 block text-[11px]">${escHtml(o.pharmacy_city || 'Bengaluru')}</span>
-              </div>
-              <div class="p-3 rounded-xl bg-slate-900/60 border border-slate-800">
-                <span class="text-slate-400 block text-[10px] uppercase font-bold mb-1">Patient Doorstep Drop</span>
-                <span class="font-semibold text-white">Status: ${escHtml(o.order_status)}</span>
-                <span class="text-slate-400 block text-[11px]">Request the six-digit handoff code from the patient.</span>
-              </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-2 pt-1">
-              ${o.order_status !== 'DELIVERED' && o.order_status !== 'IN_TRANSIT' ? `
-                <button onclick="acceptDeliveryRun('${escHtml(o.id)}')" class="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs cursor-pointer shadow-md transition-all">
-                  Accept Run
-                </button>
-              ` : ''}
-              ${!isDone ? `
-                <button onclick="openOtpModal('${escHtml(o.id)}')" class="flex-1 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer shadow-lg shadow-cyan-500/20 transition-all">
-                  <i data-lucide="shield-check" class="h-4 w-4"></i>
-                  <span>Verify Patient Delivery OTP &amp; Complete Handoff</span>
-                </button>
-              ` : `
-                <div class="text-center text-xs text-emerald-400 font-bold py-1 w-full">Completed &amp; Signed Off via Patient OTP</div>
-              `}
-            </div>
-          </div>
-        `;
-      }).join("");
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
+    # 5. Audit Logs
+    with atabs[4]:
+        if not audit_logs:
+            st.info("No administrative audit entries yet.")
+        else:
+            st.dataframe(audit_logs, use_container_width=True)
 
-    function openOtpModal(orderId) {
-      activeOtpOrderId = orderId;
-      const ord = ORDERS.find(o => o.id === orderId);
-      const sub = document.getElementById("otp-modal-subtitle");
-      if (sub && ord) {
-        sub.innerText = `Enter the six-digit OTP provided by the patient to complete handoff for #${ord.id}.`;
-      }
-      document.getElementById("modal-otp").classList.remove("hidden");
-      document.getElementById("input-delivery-otp").value = "";
-      document.getElementById("input-delivery-otp").focus();
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-    }
 
-    function closeOtpModal() {
-      document.getElementById("modal-otp").classList.add("hidden");
-    }
-
-    function confirmOtp() {
-      const val = document.getElementById("input-delivery-otp").value.trim();
-      const ord = ORDERS.find(o => o.id === activeOtpOrderId);
-      if (!ord) {
-        showToast("Order not found.", false);
-        return;
-      }
-      if (ord.order_status === "DELIVERED") {
-        showToast("Previously consumed OTP: This order has already been delivered.", false);
-        closeOtpModal();
-        return;
-      }
-      const expected = ord.delivery_otp ? String(ord.delivery_otp).trim() : "";
-      if (!expected) {
-        showToast("No active delivery OTP found for this order.", false);
-        return;
-      }
-      if (val !== expected) {
-        showToast("Invalid delivery OTP. Verification failed.", false);
-        return;
-      }
-      ord.order_status = "DELIVERED";
-      ord.delivery_otp = null; // Invalidate OTP for single-use guarantee
-      closeOtpModal();
-      renderDeliveryView();
-      renderAdminView();
-      renderPharmacyView();
-      showToast("OTP Verified! Cold-chain handoff completed successfully.", true);
-    }
-
-    // 10. Toast Notification Helper
-    function showToast(msg, isSuccess = false) {
-      const c = document.getElementById("toast-container");
-      if (!c) return;
-      const toast = document.createElement("div");
-      toast.className = `p-3 rounded-xl border text-xs font-semibold shadow-xl transition-all duration-300 pointer-events-auto flex items-center gap-2 ${
-        isSuccess
-          ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-200'
-          : 'bg-slate-900/95 border-slate-700 text-slate-200'
-      }`;
-      toast.innerHTML = `<span>${escHtml(msg)}</span>`;
-      c.appendChild(toast);
-      setTimeout(() => {
-        toast.style.opacity = '0';
-        setTimeout(() => toast.remove(), 300);
-      }, 3500);
-    }
-
-    // 11. Idempotent Initialization
-    function init() {
-      if (_initialized) return;
-      _initialized = true;
-
-      // 1. Session Restoration: check localStorage if USER is not yet set
-      if (!USER || !USER.email) {
-        try {
-          const storedUser = localStorage.getItem("mediapp_st_user");
-          if (storedUser) {
-            const parsed = JSON.parse(storedUser);
-            if (parsed && parsed.email) {
-              USER = parsed;
-            }
-          }
-        } catch (e) {
-          console.warn("Failed to restore Streamlit user session from localStorage:", e);
-        }
-      } else {
-        try {
-          localStorage.setItem("mediapp_st_user", JSON.stringify(USER));
-        } catch (e) {}
-      }
-
-      // 2. Restore cart from persistent localStorage
-      loadCartFromStorage();
-
-      // 3. Deep linking: check top window or iframe URL parameters for portal
-      let requestedPortal = null;
-      try {
-        const urlParams = new URLSearchParams(window.location.search);
-        const p = urlParams.get("portal") || urlParams.get("role") || urlParams.get("view");
-        if (p && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(p.toLowerCase())) {
-          requestedPortal = p.toLowerCase();
-        }
-      } catch (e) {}
-      try {
-        if (!requestedPortal && window.top && window.top !== window && window.top.location && window.top.location.search) {
-          const topParams = new URLSearchParams(window.top.location.search);
-          const topP = topParams.get("portal") || topParams.get("role") || topParams.get("view");
-          if (topP && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(topP.toLowerCase())) {
-            requestedPortal = topP.toLowerCase();
-          }
-        }
-      } catch (e) {}
-      try {
-        if (!requestedPortal && window.parent && window.parent !== window && window.parent.location && window.parent.location.search) {
-          const parentParams = new URLSearchParams(window.parent.location.search);
-          const parentP = parentParams.get("portal") || parentParams.get("role") || parentParams.get("view");
-          if (parentP && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(parentP.toLowerCase())) {
-            requestedPortal = parentP.toLowerCase();
-          }
-        }
-      } catch (e) {}
-
-      // If no URL parameter specified, restore portal from localStorage
-      if (!requestedPortal) {
-        try {
-          const savedPortal = localStorage.getItem("mediapp_st_portal");
-          if (savedPortal && ["customer", "pharmacy", "admin", "delivery", "landing"].includes(savedPortal.toLowerCase())) {
-            requestedPortal = savedPortal.toLowerCase();
-          }
-        } catch (e) {}
-      }
-
-      const effectivePortal = (requestedPortal && requestedPortal !== "landing")
-        ? requestedPortal
-        : ((INITIAL_PORTAL && INITIAL_PORTAL !== "landing") ? INITIAL_PORTAL : "landing");
-
-      try { renderAuthElements(); } catch (e) { console.error("renderAuthElements error:", e); }
-      try { renderCategoryPills(); } catch (e) { console.error("renderCategoryPills error:", e); }
-      try { renderMedicines(); } catch (e) { console.error("renderMedicines error:", e); }
-      try { updateCartUI(); } catch (e) { console.error("updateCartUI error:", e); }
-      try { renderPharmacyView(); } catch (e) { console.error("renderPharmacyView error:", e); }
-      try { renderAdminView(); } catch (e) { console.error("renderAdminView error:", e); }
-      try { renderDeliveryView(); } catch (e) { console.error("renderDeliveryView error:", e); }
-      try { if (window.lucide) lucide.createIcons(); } catch (e) {}
-
-      switchPortal(effectivePortal);
-      const oauthErr = __OAUTH_ERROR__;
-      if (oauthErr) {
-        showToast("Google Sign-In Alert: " + oauthErr, false);
-      }
-    }
-
-    document.addEventListener("keydown", function(e) {
-      if (e.key === "Escape") {
-        const drawer = document.getElementById("cart-drawer");
-        if (drawer && !drawer.classList.contains("hidden")) {
-          toggleCart();
-        }
-        try { closeAdminModal(); } catch (err) {}
-        try { closeOtpModal(); } catch (err) {}
-      }
-    });
-
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", init);
-    } else {
-      init();
-    }
-    window.addEventListener("load", init);
-  </script>
-</body>
-</html>
-"""
-
-final_html = template_html.replace("__MEDICINES_JSON__", _safe_json(medicines_data))
-final_html = final_html.replace("__PHARMACIES_JSON__", _safe_json(pharmacies_data))
-final_html = final_html.replace("__ORDERS_JSON__", _safe_json(orders_data))
-final_html = final_html.replace("__DDI_RULES_JSON__", _safe_json(ddi_rules_data))
-final_html = final_html.replace("__AILMENT_KB_JSON__", _safe_json(ailment_kb_data))
-final_html = final_html.replace("__GOOGLE_USER_JSON__", _safe_json(google_user))
-final_html = final_html.replace("__ROLE_GOOGLE_URLS__", _safe_json(role_google_urls))
-final_html = final_html.replace("__INITIAL_PORTAL__", html.escape(target_role))
-final_html = final_html.replace("__OAUTH_ERROR__", _safe_json(oauth_error or ""))
-
-# Direct HTML server-side portal visibility (eliminates flash & guarantees portal rendering)
-final_html = final_html.replace("__LANDING_ACTIVE__", "active" if target_role == "landing" else "")
-final_html = final_html.replace("__CUSTOMER_ACTIVE__", "active" if target_role == "customer" else "")
-final_html = final_html.replace("__PHARMACY_ACTIVE__", "active" if target_role == "pharmacy" else "")
-final_html = final_html.replace("__ADMIN_ACTIVE__", "active" if target_role == "admin" else "")
-final_html = final_html.replace("__DELIVERY_ACTIVE__", "active" if target_role == "delivery" else "")
-
-# 4. Render Full-Bleed Application Viewport
-components.html(final_html, height=900, scrolling=True)
+# ---------------------------------------------------------------------------
+# 9. Main Router
+# ---------------------------------------------------------------------------
+portal = st.session_state.get("portal", "landing")
+if portal == "customer":
+    render_customer_portal()
+elif portal == "pharmacy":
+    render_pharmacy_portal()
+elif portal == "delivery":
+    render_delivery_portal()
+elif portal == "admin":
+    render_admin_portal()
+else:
+    render_landing_page()
