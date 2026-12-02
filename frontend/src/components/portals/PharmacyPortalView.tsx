@@ -21,6 +21,7 @@ import {
 import { api } from "@/lib/api";
 import { useAuthStore } from "@/store/useAuthStore";
 import { useRealtimeSync, RealtimeEvent } from "@/lib/useRealtimeSync";
+import { PharmacistReviewDesk } from "@/components/clinical/PharmacistReviewDesk";
 
 interface PharmacyPortalViewProps {
   onBackToPortals: () => void;
@@ -87,7 +88,7 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   // Dashboard state
-  const [section, setSection] = useState<"orders" | "inventory">("orders");
+  const [section, setSection] = useState<"orders" | "prescriptions" | "inventory">("orders");
   const [orderTab, setOrderTab] = useState<OrderTab>("new");
   const [orders, setOrders] = useState<PharmacyOrderRecord[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
@@ -391,6 +392,15 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
               Orders ({orders.length})
             </button>
             <button
+              id="btn-pharmacy-prescriptions"
+              onClick={() => setSection("prescriptions")}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                section === "prescriptions" ? "bg-purple-600 text-white" : "bg-slate-900 border border-slate-800 text-slate-300"
+              }`}
+            >
+              Rx Review Desk
+            </button>
+            <button
               onClick={() => setSection("inventory")}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
                 section === "inventory" ? "bg-purple-600 text-white" : "bg-slate-900 border border-slate-800 text-slate-300"
@@ -510,9 +520,13 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
                     <div className="flex flex-wrap items-center justify-between text-[11px] text-slate-400">
                       <span>Placed: {ord.created_at}</span>
                       {ord.prescription_id && (
-                        <span className="text-amber-300 flex items-center gap-1">
-                          <FileText className="h-3 w-3" /> Rx #{ord.prescription_id}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSection("prescriptions")}
+                          className="text-amber-300 hover:text-amber-200 underline flex items-center gap-1 cursor-pointer"
+                        >
+                          <FileText className="h-3 w-3" /> Review Rx #{ord.prescription_id}
+                        </button>
                       )}
                       {ord.delivery_person_name && (
                         <span className="text-cyan-400">Rider: {ord.delivery_person_name}</span>
@@ -601,6 +615,12 @@ export function PharmacyPortalView({ onBackToPortals }: PharmacyPortalViewProps)
               </div>
             )}
           </>
+        )}
+
+        {section === "prescriptions" && (
+          <div className="space-y-4">
+            <PharmacistReviewDesk />
+          </div>
         )}
 
         {section === "inventory" && (

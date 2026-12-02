@@ -359,19 +359,31 @@ export function CartDrawer({ onOrderPlaced, onOpenUploadRx, onOpenAuth }: CartDr
                       <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                       <span>Potential Drug Interaction Alert</span>
                     </div>
-                    {cart.drug_interactions.interactions.map((interaction, idx) => (
+                    {cart.drug_interactions.interactions.map((interaction, idx) => {
+                      const raw = interaction as unknown as {
+                        drugs?: string[];
+                        drug_a?: string;
+                        drug_b?: string;
+                        severity?: string;
+                        description?: string;
+                      };
+                      const drugPairLabel = Array.isArray(raw.drugs)
+                        ? raw.drugs.join(" + ")
+                        : [raw.drug_a, raw.drug_b].filter(Boolean).join(" + ") || "Drug Interaction";
+                      return (
                       <div key={idx} className="p-2.5 rounded-lg bg-white/70 dark:bg-slate-900/70 border border-rose-500/20 text-[11px] space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-slate-800 dark:text-slate-200">
-                            {interaction.drugs.join(" + ")}
+                            {drugPairLabel}
                           </span>
                           <span className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase bg-rose-500/20 text-rose-700 dark:text-rose-400">
-                            {interaction.severity}
+                            {raw.severity || "MODERATE"}
                           </span>
                         </div>
-                        <p className="text-slate-600 dark:text-slate-400">{interaction.description}</p>
+                        <p className="text-slate-600 dark:text-slate-400">{raw.description}</p>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
